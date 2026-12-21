@@ -2006,7 +2006,8 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&destination);
-        std::fs::create_dir_all(&destination).unwrap();
+        // Real installs extract into a staging directory with a private DACL on Windows.
+        crate::fs::security::ensure_private_dir(&destination).unwrap();
 
         let extracted = extract_archive(&BUNDLE_APP, &archive, &asset, &destination).unwrap();
         assert_eq!(
