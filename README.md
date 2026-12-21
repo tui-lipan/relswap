@@ -50,7 +50,9 @@ whole signed `.app` on macOS instead of one executable. The archive holds
 bundle itself. relswap keeps each version's bundle under `versions/<version>/`, copies the
 version being activated beside the command path, and swaps the two directories atomically, so
 the app is never missing. The `active` file records which version the bundle holds.
-Reinstalling the active version puts back a bundle that was removed or replaced.
+Reinstalling the active version puts back a bundle that was removed, replaced or damaged.
+The signed archive stays beside each retained bundle, so rollback and recovery check every file in
+it and not only the main executable.
 
 Pass `--macos-bundle <name>` to `relswap manifest`, `sign` and `verify` for such an app.
 A manifest with a bundle asset can only be read by relswap 0.0.15 or later.
@@ -76,4 +78,5 @@ starting the newer seed.
 `Installation::prune_versions(keep)` removes retained versions other than the active one, the
 previous one and those in `keep`, such as releases a running process still uses. Each directory
 is moved into `.staging/` before it is deleted, and one that cannot be moved because a file in it
-is in use stays for a later pass.
+is in use stays for a later pass. Files that cannot be deleted yet stay in `.staging/` until a
+later operation removes them.

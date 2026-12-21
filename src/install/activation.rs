@@ -3,6 +3,7 @@
 use super::journal::{launcher_metadata, validate_install_state, validate_version_state};
 use super::*;
 use crate::release::{ReleaseMetadata, ReleaseTarget};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -387,9 +388,10 @@ impl<D: Downloader> Installation<D> {
                 continue;
             }
             let dir = self.version_dir(&version);
-            let trash = staging.join(format!("prune-{version}-{}", random_id("prune")?));
+            let trash = staging.join(format!("{PRUNE_PREFIX}{version}-{}", random_id("prune")?));
             match executable::rename_new(&dir, &trash) {
                 Ok(()) => {
+                    // Whatever cannot be deleted yet is retried by the next staging cleanup.
                     let _ = fs::remove_dir_all(&trash);
                     removed.push(version);
                 }
@@ -628,12 +630,16 @@ impl<D: Downloader> Installation<D> {
                             (launcher.size, launcher.sha256.as_str())
                         };
                     executable::ensure_regular_file(&self.command_path)?;
-                    verify_file_digest(
-                        &self.command_path,
-                        launcher_size,
-                        launcher_sha256,
-                        "installed launcher",
-                    )?;
+                    // An adopted launcher belongs to another installer and may come from another
+                    // release, so a retry after an interrupted adoption must not compare it.
+                    if !(self.adopt_existing_command && self.is_adoptable_windows_launcher()?) {
+                        verify_file_digest(
+                            &self.command_path,
+                            launcher_size,
+                            launcher_sha256,
+                            "installed launcher",
+                        )?;
+                    }
                 }
             }
         } else {
@@ -1019,6 +1025,8 @@ impl<D: Downloader> Installation<D> {
                 &archive_path,
                 &transaction.version_dir.join(COMPANION_ARCHIVE),
             )?;
+        } else if target.macos_bundle(self.app).is_some() {
+            executable::rename_new(&archive_path, &transaction.version_dir.join(BUNDLE_ARCHIVE))?;
         }
         executable::atomic_replace_file_with_mode(
             &transaction.version_dir.join(MANIFEST_FILE),
@@ -1235,15 +1243,21 @@ impl<D: Downloader> Installation<D> {
         let payload = dir.join(self.payload_relative_path());
         executable::ensure_regular_file(&payload)?;
         verify_file_digest(&payload, state.size, &state.binary_sha256, "payload")?;
-        if let Some(bundle) = self.effective_macos_bundle(target) {
-            let bundle_dir = dir.join(bundle);
-            let metadata = fs::symlink_metadata(&bundle_dir)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if let Some(bundle) = target.macos_bundle(self.app) {
+            // The manifest signs only the main executable and the archive. The retained archive
+            // vouches for everything else in the bundle.
+            let archive = read_regular_limited(
+                &dir.join(BUNDLE_ARCHIVE),
+                release::MAX_ARCHIVE_SIZE as usize,
+            )?;
+            let signed = release::inspect_archive(self.app, &archive, selected.asset)?;
+            if BundleContents::read(&dir.join(bundle))?
+                != BundleContents::from_archive(&signed.bundle_files)
+            {
                 return Err(InstallError::Invalid(
-                    "retained macOS app bundle is not a real directory".into(),
+                    "retained macOS app bundle differs from its signed archive".into(),
                 ));
             }
-            executable::ensure_regular_file(&bundle_dir.join("Contents").join("Info.plist"))?;
         }
         if target.is_windows() {
             let launcher = selected.launcher().ok_or_else(|| {
@@ -1265,7 +1279,7 @@ impl<D: Downloader> Installation<D> {
             self.app,
             dir,
             target,
-            self.effective_macos_bundle(target),
+            target.macos_bundle(self.app),
             &companions,
         )?;
         Ok(state)
@@ -1627,7 +1641,7 @@ fn validate_exact_version_members(
             .and_then(|name| name.to_str())
             .ok_or_else(|| InstallError::Invalid("version member is not UTF-8".into()))?;
         let allowed = if let Some(bundle) = macos_bundle {
-            name == bundle || metadata_members.contains(&name)
+            name == bundle || name == BUNDLE_ARCHIVE || metadata_members.contains(&name)
         } else if target.is_windows() {
             name == payload_windows
                 || metadata_members.contains(&name)
@@ -1658,4 +1672,68 @@ fn validate_exact_version_members(
         }
     }
     Ok(())
+}
+
+/// Every file of an `.app` bundle by relative path, with its digest and whether it is executable.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct BundleContents(BTreeMap<String, (String, bool)>);
+
+impl BundleContents {
+    fn from_archive(files: &[release::BundleFile]) -> Self {
+        Self(
+            files
+                .iter()
+                .map(|file| {
+                    (
+                        file.relative_path.clone(),
+                        (release::sha256_bytes(&file.data), file.mode & 0o111 != 0),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Read a bundle from disk, refusing links and special files.
+    pub(super) fn read(bundle: &Path) -> Result<Self> {
+        let mut contents = BTreeMap::new();
+        Self::read_dir(bundle, "", &mut contents)?;
+        Ok(Self(contents))
+    }
+
+    fn read_dir(
+        dir: &Path,
+        prefix: &str,
+        contents: &mut BTreeMap<String, (String, bool)>,
+    ) -> Result<()> {
+        let metadata = fs::symlink_metadata(dir)?;
+        if !metadata.is_dir() || executable::is_reparse_point(dir)? {
+            return Err(InstallError::Invalid(format!(
+                "macOS app bundle path is not a real directory: {}",
+                dir.display()
+            )));
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| {
+                InstallError::Invalid("macOS app bundle member is not UTF-8".into())
+            })?;
+            let path = entry.path();
+            let relative = format!("{prefix}{name}");
+            if fs::symlink_metadata(&path)?.is_dir() {
+                Self::read_dir(&path, &format!("{relative}/"), contents)?;
+                continue;
+            }
+            let mut file = executable::open_regular_file_secure(&path)?;
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                file.metadata()?.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            contents.insert(relative, (release::sha256_reader(&mut file)?, executable));
+        }
+        Ok(())
+    }
 }

@@ -1036,7 +1036,8 @@ pub fn atomic_swap_dir(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 /// Recursively copy a regular directory tree into a newly-created `destination`, refusing symlinks
-/// and special files and syncing every written file and directory.
+/// and special files and syncing every written file and directory. The copy is world-readable
+/// whatever the source modes are: directories are `0755`, files `0755` or `0644`.
 pub fn copy_dir_tree(source: &Path, destination: &Path) -> io::Result<()> {
     ensure_directory(source)?;
     ensure_directory_tree(destination)?;
@@ -1088,6 +1089,13 @@ pub fn copy_dir_tree(source: &Path, destination: &Path) -> io::Result<()> {
                 format!("refusing to copy special file {}", src_path.display()),
             ));
         }
+    }
+    // Directories are created private. An activated bundle has to open for every account, as the
+    // same app copied out of a disk image does.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o755))?;
     }
     sync_dir(destination)
 }

@@ -135,16 +135,17 @@ Commands:\n\
       existing files are never overwritten. Keep PATH to the private key outside the repository.\n\
   rotate --id ID --private-key PATH --public-key PATH\n\
       Generate a rotation key pair suitable for appending to the trust store.\n\
-  manifest --name APP [--launcher-name FILE] --version VERSION --output PATH\n\
-           [--artifacts-dir DIR] [--archive PATH ...] [--expires-at RFC3339]\n\
+  manifest --name APP [--launcher-name FILE] [--macos-bundle NAME.app]\n\
+           --version VERSION --output PATH [--artifacts-dir DIR] [--archive PATH ...]\n\
+           [--expires-at RFC3339]\n\
       Inspect completed canonical archives, write {{name}}-release.json, and write adjacent\n\
       .sha256 files from the final archive bytes.\n\
-  sign --name APP [--launcher-name FILE] --manifest PATH --output PATH --key-id ID\n\
-       [--private-key PATH] [--append]\n\
+  sign --name APP [--launcher-name FILE] [--macos-bundle NAME.app]\n\
+       --manifest PATH --output PATH --key-id ID [--private-key PATH] [--append]\n\
       Sign the exact manifest bytes. The private key is base64 in PATH, or in\n\
       RELSWAP_RELEASE_PRIVATE_KEY when PATH is omitted.\n\
-  verify --name APP [--launcher-name FILE] --manifest PATH --signatures PATH --keys PATH\n\
-         --artifacts-dir DIR\n\
+  verify --name APP [--launcher-name FILE] [--macos-bundle NAME.app]\n\
+         --manifest PATH --signatures PATH --keys PATH --artifacts-dir DIR\n\
       Verify the rotation envelope, trusted public key, archive layout, payload hashes, sizes,\n\
       and adjacent checksums.\n\
   trust-check --keys PATH\n\

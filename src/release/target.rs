@@ -69,6 +69,10 @@ impl Target {
 
     /// The macOS `.app` bundle directory name for this target, when configured on `app`.
     pub const fn macos_bundle(self, app: &App) -> Option<&'static str> {
+        #[cfg(test)]
+        if app.activates_bundle_on_any_unix() && !self.is_windows() {
+            return app.macos_bundle;
+        }
         if self.is_macos() {
             app.macos_bundle
         } else {

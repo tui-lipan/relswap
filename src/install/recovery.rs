@@ -1,5 +1,6 @@
 //! Crash recovery, journal reconciliation, and staging cleanup.
 
+use super::activation::BundleContents;
 #[cfg(windows)]
 use super::journal::read_json;
 use super::journal::validate_install_state;
@@ -57,9 +58,26 @@ impl<D: Downloader> Installation<D> {
         if let Some(install) = &install {
             validate_install_state(install)?;
         }
-        let pointer = self.read_pointer_unlocked()?;
+        let mut pointer = self.read_pointer_unlocked()?;
         if let Some(pending) = pending {
             validate_pending(&pending)?;
+            // A first bundle install that stopped after placing the bundle but before writing
+            // `active` has no earlier version to return to. Finish it: dropping the journal would
+            // leave a bundle nothing owns, which a later install has to refuse to replace.
+            if self.uses_bundle_activation()
+                && pointer.is_none()
+                && pending.from.is_none()
+                && self
+                    .verify_final_version(&pending.to, None)
+                    .is_ok_and(|_| self.installed_bundle_matches(&pending.to))
+            {
+                self.sync_affected_parents()?;
+                executable::atomic_replace_file(
+                    &self.active_path(),
+                    pending.to.to_string().as_bytes(),
+                )?;
+                pointer = Some(pending.to.clone());
+            }
             match pointer {
                 Some(pointer) if pointer == pending.to => {
                     let state = self.verify_final_version(
@@ -189,23 +207,27 @@ impl<D: Downloader> Installation<D> {
     /// fresh copy in when the bundle is missing (moved to the Trash) or holds other bytes (an older
     /// DMG dragged over it). Returns whether the bundle had to be replaced.
     pub(super) fn reconcile_bundle_to_version(&self, expected: &Version) -> Result<bool> {
-        let state = self.verify_final_version(expected, None)?;
-        let installed_payload = self
-            .command_path
-            .join("Contents")
-            .join("MacOS")
-            .join(self.app.host_payload_name());
-        let matches = verify_file_digest(
-            &installed_payload,
-            state.size,
-            &state.binary_sha256,
-            "installed bundle payload",
-        )
-        .is_ok();
+        self.verify_final_version(expected, None)?;
+        let matches = self.installed_bundle_matches(expected);
         if !matches {
             self.swap_bundle_into_command_path(expected)?;
         }
         Ok(!matches)
+    }
+
+    /// Whether every file of the bundle at the command path equals the retained `version`, which
+    /// the caller has verified. An unreadable bundle does not match.
+    fn installed_bundle_matches(&self, version: &Version) -> bool {
+        let Some(retained) = self.bundle_dir(version) else {
+            return false;
+        };
+        match (
+            BundleContents::read(&retained),
+            BundleContents::read(&self.command_path),
+        ) {
+            (Ok(retained), Ok(installed)) => retained == installed,
+            _ => false,
+        }
     }
 
     fn launcher_state_disagrees(
@@ -279,7 +301,16 @@ impl<D: Downloader> Installation<D> {
                     }
                 }
             }
-            fs::remove_dir_all(path)?;
+            let pruned = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(PRUNE_PREFIX));
+            match fs::remove_dir_all(path) {
+                // A pruned version can hold files a running process still uses, which Windows
+                // refuses to delete. It is only garbage, so it must not block any operation.
+                Err(_) if pruned => {}
+                result => result?,
+            }
         }
         executable::sync_dir(&staging)?;
         if self.uses_bundle_activation() {

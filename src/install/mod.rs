@@ -34,6 +34,9 @@ const MANIFEST_FILE: &str = "release.json";
 const SIGNATURE_FILE: &str = "release.signatures.json";
 const VERSION_FILE: &str = "version.json";
 const COMPANION_ARCHIVE: &str = "companions.zip";
+const BUNDLE_ARCHIVE: &str = "bundle.tar.gz";
+/// Names a pruned version waiting for deletion in the staging directory.
+const PRUNE_PREFIX: &str = "prune-";
 #[cfg(windows)]
 const LAUNCHER_CREATED_MARKER: &str = ".launcher-created";
 
@@ -257,8 +260,6 @@ pub struct Installation<D = UreqDownloader> {
     /// Allow adopting an already-present app bundle (macOS) or installer-placed launcher (Windows)
     /// at `command_path` when transitioning an external desktop install into managed updates.
     adopt_existing_command: bool,
-    #[cfg(test)]
-    test_bundle_mode: bool,
 }
 
 /// Short name suitable for callers that think in terms of a manager rather than an installation.
@@ -284,8 +285,6 @@ impl<D: Downloader> Installation<D> {
             fault: Arc::new(fault),
             trusted_keys: None,
             adopt_existing_command: false,
-            #[cfg(test)]
-            test_bundle_mode: false,
         }
     }
 
@@ -310,12 +309,6 @@ impl<D: Downloader> Installation<D> {
     /// at `command_path` instead of refusing to touch an unmanaged path.
     pub fn with_adopt_existing(mut self, adopt: bool) -> Self {
         self.adopt_existing_command = adopt;
-        self
-    }
-
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn with_test_bundle_mode(mut self) -> Self {
-        self.test_bundle_mode = true;
         self
     }
 
@@ -363,22 +356,7 @@ impl<D: Downloader> Installation<D> {
     }
 
     pub(super) fn uses_bundle_activation(&self) -> bool {
-        #[cfg(test)]
-        if self.test_bundle_mode {
-            return self.app.macos_bundle.is_some();
-        }
         self.app.uses_macos_bundle()
-    }
-
-    pub(super) fn effective_macos_bundle(
-        &self,
-        target: release::ReleaseTarget,
-    ) -> Option<&'static str> {
-        #[cfg(test)]
-        if self.test_bundle_mode {
-            return self.app.macos_bundle;
-        }
-        target.macos_bundle(self.app)
     }
 
     pub(super) fn uses_active_file_pointer(&self) -> bool {
@@ -1374,7 +1352,6 @@ mod tests {
         responses: Mutex<HashMap<String, release::DownloadResponse>>,
     }
 
-    #[cfg(unix)]
     impl FixtureDownloader {
         fn add(&self, url: String, bytes: Vec<u8>) {
             let parsed = Url::parse(&url).unwrap();
@@ -2197,239 +2174,407 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Taking over an installer's launcher from another release must survive an interruption
+    /// after the version directory is in place.
+    #[cfg(windows)]
     #[test]
-    fn bundle_activation_supports_install_adoption_swap_rollback_and_crash_recovery() {
-        static BUNDLE_APP: App = App {
-            name: "rozi-desktop",
+    fn interrupted_adoption_of_a_foreign_launcher_can_be_retried() {
+        let version = Version::parse("1.2.3").unwrap();
+        let root = test_temp_dir().join(format!("relswap-adopt-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let command = root.join("bin/hyprmux.exe");
+        fs_security::ensure_private_dir(&root).unwrap();
+        fs_security::ensure_private_dir(&root.join("bin")).unwrap();
+        fs::write(&command, b"launcher from another release").unwrap();
+
+        let manager = |stop_at: Option<FaultPoint>| {
+            let (metadata, key, archive) = signed_fixture(&version);
+            let downloader = FixtureDownloader::default();
+            let base = metadata.release_base.to_string();
+            let archive_name = Target::current().unwrap().archive_name(&TEST_APP, &version);
+            for (name, bytes) in [
+                (TEST_APP.metadata_filename(), metadata.manifest_bytes),
+                (TEST_APP.signature_filename(), metadata.signature_bytes),
+                (archive_name, archive),
+            ] {
+                downloader.add(format!("{base}{name}"), bytes);
+            }
+            Installation::new(&TEST_APP, &root, &command, downloader, move |point| {
+                if Some(point) == stop_at {
+                    Err(io::Error::other("simulated interruption"))
+                } else {
+                    Ok(())
+                }
+            })
+            .with_trusted_keys(vec![key])
+            .with_adopt_existing(true)
+        };
+        assert!(
+            manager(Some(FaultPoint::VersionRenamed))
+                .install_version(version.clone())
+                .is_err()
+        );
+        assert!(
+            manager(None)
+                .install_version(version.clone())
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            fs::read(&command).unwrap(),
+            b"launcher from another release"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod bundles {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const BUNDLE: &str = crate::app::ANY_UNIX_TEST_BUNDLE;
+        const MAIN: &str = "Contents/MacOS/demo-desktop";
+        const SIBLING: &str = "Contents/MacOS/demo";
+
+        static APP: App = App {
+            name: "demo-desktop",
             version: "1.0.0",
-            repository_url: "https://example.test/rozi/",
+            repository_url: "https://github.com/tui-lipan/demo/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
-            macos_bundle: Some("rozi.app"),
+            macos_bundle: Some(BUNDLE),
             activation: ActivationStrategy::UnixSymlink,
             self_test: None,
         };
 
-        let target = Target::current().unwrap();
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
-        let trusted = TrustedKey::ed25519("bundle-test", signing.verifying_key().to_bytes());
-
-        let write_bundle_version = |manager: &Installation<FixtureDownloader>,
-                                    version: &Version,
-                                    payload: &[u8],
-                                    installation_id: &str| {
-            let dir = manager.version_dir(version);
-            fs_security::ensure_private_dir(&dir).unwrap();
-            let bundle = dir.join("rozi.app");
-            fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
-            fs::write(bundle.join("Contents/Info.plist"), b"<plist/>").unwrap();
-            let exe = bundle.join("Contents/MacOS/rozi-desktop");
-            fs::write(&exe, payload).unwrap();
-            executable::set_executable(&exe).unwrap();
-
-            let archive = b"dummy-bundle-archive";
-            let asset = ReleaseAsset::new(
-                &BUNDLE_APP,
-                version,
-                target,
-                archive.len() as u64,
-                release::sha256_bytes(archive),
-                payload.len() as u64,
-                release::sha256_bytes(payload),
-            );
-            let manifest = ReleaseManifest::new(
-                &BUNDLE_APP,
-                version.clone(),
-                "2026-08-02T12:00:00Z",
-                "2099-08-02T12:00:00Z",
-                BTreeMap::from([(target, asset)]),
-            )
-            .unwrap();
-            let manifest_bytes = manifest.to_bytes(&BUNDLE_APP).unwrap();
-            let signature_bytes =
-                sign_manifest_bytes(&manifest_bytes, "bundle-test", &signing).unwrap();
-            fs::write(dir.join(MANIFEST_FILE), &manifest_bytes).unwrap();
-            fs::write(dir.join(SIGNATURE_FILE), &signature_bytes).unwrap();
-            let state = VersionState {
-                schema_version: STATE_SCHEMA_VERSION,
-                version: version.clone(),
-                target,
-                binary_sha256: release::sha256_bytes(payload),
-                size: payload.len() as u64,
-                installation_id: installation_id.to_string(),
-                launcher: None,
-            };
-            manager.write_version_state(&dir, &state).unwrap();
-        };
-
-        let root = test_temp_dir().join(format!("relswap-bundle-lifecycle-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let apps_dir = root.join("Applications");
-        let managed_root = root.join("managed");
-        let app_bundle = apps_dir.join("rozi.app");
-        let install_id = "b".repeat(64);
-        let v1 = Version::parse("1.0.0").unwrap();
-        let v2 = Version::parse("2.0.0").unwrap();
-
-        // Simulate an existing DMG-installed rozi.app bundle.
-        fs::create_dir_all(app_bundle.join("Contents/MacOS")).unwrap();
-        fs::write(
-            app_bundle.join("Contents/Info.plist"),
-            b"<plist>dmg</plist>",
-        )
-        .unwrap();
-        fs::write(app_bundle.join("Contents/MacOS/rozi-desktop"), b"dmg-0.9").unwrap();
-
-        // Without adoption, replacing an existing unmanaged bundle is refused.
-        let strict = Installation::new(
-            &BUNDLE_APP,
-            &managed_root,
-            &app_bundle,
-            FixtureDownloader::default(),
-            NoFaultInjector,
-        )
-        .with_trusted_keys(vec![trusted.clone()])
-        .with_test_bundle_mode();
-        assert!(!strict.can_adopt_existing_command().unwrap());
-        assert!(strict.ensure_command_owned(None, None).is_err());
-
-        // With adoption enabled, a real bundle containing Info.plist + executable is adoptable.
-        let manager = Installation::new(
-            &BUNDLE_APP,
-            &managed_root,
-            &app_bundle,
-            FixtureDownloader::default(),
-            NoFaultInjector,
-        )
-        .with_trusted_keys(vec![trusted.clone()])
-        .with_adopt_existing(true)
-        .with_test_bundle_mode();
-        assert!(manager.can_adopt_existing_command().unwrap());
-        {
-            let _lock = manager.lock_for_mutation().unwrap();
-            manager.ensure_private_layout().unwrap();
-            write_bundle_version(&manager, &v1, b"desktop-v1", &install_id);
-            write_bundle_version(&manager, &v2, b"desktop-v2", &install_id);
-
-            // Activate v1 (replaces DMG bundle atomically).
-            manager
-                .activate_pointer_and_state(None, v1.clone(), install_id.clone(), None, None, None)
-                .unwrap();
+        fn version(major: u64) -> Version {
+            Version::new(major, 0, 0)
         }
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v1"
-        );
-        assert_eq!(manager.read_pointer_unlocked().unwrap(), Some(v1.clone()));
 
-        // Activate v2 (swaps v1 -> v2 atomically).
-        let prior = manager.read_install_state().unwrap();
-        manager
-            .activate_pointer_and_state(
-                Some(v1.clone()),
-                v2.clone(),
-                install_id.clone(),
-                prior,
-                None,
-                None,
+        fn main_bytes(version: &Version) -> Vec<u8> {
+            format!("desktop {version}").into_bytes()
+        }
+
+        fn archive(target: Target, version: &Version) -> Vec<u8> {
+            let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+            let root = target.root_name(&APP, version);
+            for dir in ["", BUNDLE] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("{root}/{dir}"), io::empty())
+                    .unwrap();
+            }
+            for (path, bytes, mode) in [
+                ("Contents/Info.plist", b"<plist/>".to_vec(), 0o644),
+                (MAIN, main_bytes(version), 0o755),
+                (SIBLING, format!("cli {version}").into_bytes(), 0o755),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                builder
+                    .append_data(
+                        &mut header,
+                        format!("{root}/{BUNDLE}/{path}"),
+                        Cursor::new(bytes),
+                    )
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap()
+        }
+
+        /// A temporary `Applications` directory, a managed root, and signed releases 1.0.0 to 3.0.0.
+        struct Lab {
+            root: PathBuf,
+            app: PathBuf,
+        }
+
+        impl Lab {
+            fn new(name: &str) -> Self {
+                let root =
+                    test_temp_dir().join(format!("relswap-bundle-{name}-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&root);
+                fs::create_dir_all(root.join("Applications")).unwrap();
+                let app = root.join("Applications").join(BUNDLE);
+                Self { root, app }
+            }
+
+            fn manager_with<F: FaultInjector + 'static>(
+                &self,
+                fault: F,
+            ) -> Installation<FixtureDownloader> {
+                let target = Target::current().unwrap();
+                let signing = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+                let downloader = FixtureDownloader::default();
+                for version in [version(1), version(2), version(3)] {
+                    let archive = archive(target, &version);
+                    let payload = main_bytes(&version);
+                    let asset = ReleaseAsset::new(
+                        &APP,
+                        &version,
+                        target,
+                        archive.len() as u64,
+                        release::sha256_bytes(&archive),
+                        payload.len() as u64,
+                        release::sha256_bytes(&payload),
+                    );
+                    let manifest = ReleaseManifest::new(
+                        &APP,
+                        version.clone(),
+                        "2026-08-02T12:00:00Z",
+                        "2099-08-02T12:00:00Z",
+                        BTreeMap::from([(target, asset)]),
+                    )
+                    .unwrap()
+                    .to_bytes(&APP)
+                    .unwrap();
+                    let signature =
+                        sign_manifest_bytes(&manifest, "bundle-test", &signing).unwrap();
+                    let base = format!("{}releases/download/v{version}/", APP.repository_url);
+                    for (name, bytes) in [
+                        (APP.metadata_filename(), manifest),
+                        (APP.signature_filename(), signature),
+                        (target.archive_name(&APP, &version), archive),
+                    ] {
+                        downloader.add(format!("{base}{name}"), bytes);
+                    }
+                }
+                Installation::new(
+                    &APP,
+                    self.root.join("managed"),
+                    &self.app,
+                    downloader,
+                    fault,
+                )
+                .with_trusted_keys(vec![TrustedKey::ed25519(
+                    "bundle-test",
+                    signing.verifying_key().to_bytes(),
+                )])
+            }
+
+            fn manager(&self) -> Installation<FixtureDownloader> {
+                self.manager_with(NoFaultInjector)
+            }
+
+            fn installed(&self, path: &str) -> String {
+                fs::read_to_string(self.app.join(path)).unwrap()
+            }
+
+            /// Leave the state of a process that died after placing `to` and before writing
+            /// `active`.
+            fn crash_before_active(&self, from: Option<Version>, to: &Version) {
+                let manager = self.manager();
+                manager
+                    .write_pending(&PendingActivation {
+                        schema_version: STATE_SCHEMA_VERSION,
+                        from,
+                        to: to.clone(),
+                        transaction_id: "c".repeat(64),
+                    })
+                    .unwrap();
+                manager.swap_bundle_into_command_path(to).unwrap();
+            }
+        }
+
+        impl Drop for Lab {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn install_update_and_rollback_replace_the_whole_bundle() {
+            let lab = Lab::new("lifecycle");
+            let manager = lab.manager();
+            for version in [version(1), version(2)] {
+                assert!(manager.install_version(version.clone()).unwrap().changed);
+                assert_eq!(lab.installed(MAIN), format!("desktop {version}"));
+                assert_eq!(lab.installed(SIBLING), format!("cli {version}"));
+            }
+            assert_eq!(manager.rollback().unwrap().version, version(1));
+            assert_eq!(lab.installed(SIBLING), "cli 1.0.0");
+            assert_eq!(manager.read_pointer_unlocked().unwrap(), Some(version(1)));
+        }
+
+        #[test]
+        fn an_activated_bundle_opens_for_every_account() {
+            let lab = Lab::new("modes");
+            lab.manager().install_version(version(1)).unwrap();
+            for (path, expected) in [
+                ("", 0o755),
+                ("Contents", 0o755),
+                ("Contents/MacOS", 0o755),
+                (MAIN, 0o755),
+                ("Contents/Info.plist", 0o644),
+            ] {
+                let mode = fs::metadata(lab.app.join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, expected, "{path:?}");
+            }
+        }
+
+        #[test]
+        fn an_existing_bundle_is_replaced_only_with_adoption() {
+            let lab = Lab::new("adopt");
+            fs::create_dir_all(lab.app.join("Contents/MacOS")).unwrap();
+            fs::write(lab.app.join("Contents/Info.plist"), b"<plist>dmg</plist>").unwrap();
+            fs::write(lab.app.join(MAIN), b"dmg").unwrap();
+            assert!(lab.manager().install_version(version(1)).is_err());
+            assert_eq!(lab.installed(MAIN), "dmg");
+            lab.manager()
+                .with_adopt_existing(true)
+                .install_version(version(1))
+                .unwrap();
+            assert_eq!(lab.installed(MAIN), "desktop 1.0.0");
+        }
+
+        #[test]
+        fn reinstalling_restores_a_missing_replaced_or_damaged_bundle() {
+            let lab = Lab::new("restore");
+            let manager = lab.manager();
+            manager.install_version(version(1)).unwrap();
+            assert!(!manager.install_version(version(1)).unwrap().changed);
+
+            fs::write(lab.app.join(MAIN), b"older dmg").unwrap();
+            assert!(manager.install_version(version(1)).unwrap().changed);
+            fs::remove_file(lab.app.join(SIBLING)).unwrap();
+            assert!(manager.install_version(version(1)).unwrap().changed);
+            assert_eq!(lab.installed(SIBLING), "cli 1.0.0");
+            fs::remove_dir_all(&lab.app).unwrap();
+            assert!(manager.install_version(version(1)).unwrap().changed);
+            assert_eq!(lab.installed(MAIN), "desktop 1.0.0");
+        }
+
+        #[test]
+        fn rollback_refuses_a_retained_bundle_with_any_damaged_file() {
+            let lab = Lab::new("damaged");
+            let manager = lab.manager();
+            manager.install_version(version(1)).unwrap();
+            manager.install_version(version(2)).unwrap();
+            fs::write(
+                manager.bundle_dir(&version(1)).unwrap().join(SIBLING),
+                b"damaged",
             )
             .unwrap();
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v2"
-        );
-        assert_eq!(manager.read_pointer_unlocked().unwrap(), Some(v2.clone()));
+            let error = manager.rollback().unwrap_err().to_string();
+            assert!(error.contains("differs from its signed archive"), "{error}");
+            assert_eq!(lab.installed(SIBLING), "cli 2.0.0");
+        }
 
-        // Rollback v2 -> v1 swaps bundle back cleanly.
-        assert_eq!(manager.rollback().unwrap().version, v1);
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v1"
-        );
-        assert_eq!(manager.read_pointer_unlocked().unwrap(), Some(v1.clone()));
-
-        // Reinstalling the active version restores the app the user replaced or removed, and
-        // leaves a matching app alone.
-        assert!(!manager.reconcile_bundle_to_version(&v1).unwrap());
-        fs::write(app_bundle.join("Contents/MacOS/rozi-desktop"), b"older-dmg").unwrap();
-        assert!(manager.reconcile_bundle_to_version(&v1).unwrap());
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v1"
-        );
-        fs::remove_dir_all(&app_bundle).unwrap();
-        assert!(manager.reconcile_bundle_to_version(&v1).unwrap());
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v1"
-        );
-
-        // Crash recovery: simulate crash after atomic_swap_dir (v2 in rozi.app) before `active`
-        // moved from v1 to v2, plus a leftover `.rozi.app.relswap-*` staging directory.
-        manager.swap_bundle_into_command_path(&v2).unwrap();
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v2"
-        );
-        let stale_stage = apps_dir.join(".rozi.app.relswap-stale");
-        fs::create_dir_all(&stale_stage).unwrap();
-        manager
-            .write_pending(&PendingActivation {
-                schema_version: STATE_SCHEMA_VERSION,
-                from: Some(v1.clone()),
-                to: v2.clone(),
-                transaction_id: "c".repeat(64),
+        #[test]
+        fn a_first_install_stopped_before_active_is_finished_by_recovery() {
+            let lab = Lab::new("first-crash");
+            // Stop once the version directory exists, then place the bundle as activation would.
+            lab.manager_with(|point: FaultPoint| match point {
+                FaultPoint::VersionRenamed => Err(io::Error::other("simulated power loss")),
+                _ => Ok(()),
             })
-            .unwrap();
-        assert!(manager.recover_if_managed().unwrap());
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v1"
-        );
-        assert!(!stale_stage.exists());
-        assert!(!manager.pending_path().exists());
+            .install_version(version(1))
+            .unwrap_err();
+            lab.crash_before_active(None, &version(1));
 
-        // Crash recovery after PointerSwitched (both rozi.app and active moved to v2, install.json
-        // still on v1): recovery finishes install.json to v2.
-        let faulty = Installation::new(
-            &BUNDLE_APP,
-            &managed_root,
-            &app_bundle,
-            FixtureDownloader::default(),
-            |point: FaultPoint| {
-                if point == FaultPoint::PointerSwitched {
-                    Err(io::Error::other("simulated power loss"))
-                } else {
-                    Ok(())
-                }
-            },
-        )
-        .with_trusted_keys(vec![trusted])
-        .with_adopt_existing(true)
-        .with_test_bundle_mode();
-        let prior = faulty.read_install_state().unwrap();
-        assert!(
-            faulty
-                .activate_pointer_and_state(
-                    Some(v1.clone()),
-                    v2.clone(),
-                    install_id,
-                    prior,
-                    None,
-                    None,
-                )
-                .is_err()
-        );
-        assert!(manager.recover_if_managed().unwrap());
-        let state = manager.current_state().unwrap().unwrap();
-        assert_eq!(state.active, Some(v2));
-        assert_eq!(state.previous, Some(v1));
-        assert_eq!(
-            fs::read(app_bundle.join("Contents/MacOS/rozi-desktop")).unwrap(),
-            b"desktop-v2"
-        );
+            let manager = lab.manager();
+            assert!(manager.recover_if_managed().unwrap());
+            let state = manager.current_state().unwrap().unwrap();
+            assert_eq!(state.active, Some(version(1)));
+            assert_eq!(state.previous, None);
+            assert!(!manager.pending_path().exists());
+            assert!(manager.install_version(version(2)).unwrap().changed);
+        }
 
-        let _ = fs::remove_dir_all(root);
+        #[test]
+        fn a_first_install_stopped_before_the_swap_leaves_the_other_bundle_alone() {
+            let lab = Lab::new("first-crash-early");
+            fs::create_dir_all(lab.app.join("Contents/MacOS")).unwrap();
+            fs::write(lab.app.join("Contents/Info.plist"), b"<plist>dmg</plist>").unwrap();
+            fs::write(lab.app.join(MAIN), b"dmg").unwrap();
+            lab.manager_with(|point: FaultPoint| match point {
+                FaultPoint::PendingWritten => Err(io::Error::other("simulated power loss")),
+                _ => Ok(()),
+            })
+            .with_adopt_existing(true)
+            .install_version(version(1))
+            .unwrap_err();
+
+            let manager = lab.manager();
+            assert!(!manager.recover_if_managed().unwrap());
+            assert_eq!(lab.installed(MAIN), "dmg");
+            assert_eq!(manager.read_pointer_unlocked().unwrap(), None);
+        }
+
+        #[test]
+        fn an_interrupted_update_recovers_the_bundle_that_active_names() {
+            let lab = Lab::new("update-crash");
+            let manager = lab.manager();
+            manager.install_version(version(1)).unwrap();
+            manager.install_version(version(2)).unwrap();
+            manager.rollback().unwrap();
+
+            // Before `active` moved: back to 1.0.0, and leftover bundle copies are removed.
+            lab.crash_before_active(Some(version(1)), &version(2));
+            let stale = lab
+                .root
+                .join("Applications")
+                .join(format!(".{BUNDLE}.relswap-stale"));
+            fs::create_dir_all(&stale).unwrap();
+            assert!(manager.recover_if_managed().unwrap());
+            assert_eq!(lab.installed(MAIN), "desktop 1.0.0");
+            assert!(!stale.exists());
+            assert!(!manager.pending_path().exists());
+
+            // After `active` moved: forward to 2.0.0.
+            lab.manager_with(|point: FaultPoint| match point {
+                FaultPoint::PointerSwitched => Err(io::Error::other("simulated power loss")),
+                _ => Ok(()),
+            })
+            .install_version(version(2))
+            .unwrap_err();
+            assert!(manager.recover_if_managed().unwrap());
+            let state = manager.current_state().unwrap().unwrap();
+            assert_eq!(state.active, Some(version(2)));
+            assert_eq!(state.previous, Some(version(1)));
+            assert_eq!(lab.installed(MAIN), "desktop 2.0.0");
+        }
+
+        #[test]
+        fn a_pruned_version_that_cannot_be_deleted_blocks_nothing() {
+            let lab = Lab::new("prune");
+            let manager = lab.manager();
+            for version in [version(1), version(2), version(3)] {
+                manager.install_version(version).unwrap();
+            }
+            // A read-only directory stands in for a file Windows keeps because it is running.
+            let locked = manager
+                .bundle_dir(&version(1))
+                .unwrap()
+                .join("Contents/MacOS");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+            assert_eq!(manager.prune_versions(&[]).unwrap(), vec![version(1)]);
+
+            let pruned = || {
+                fs::read_dir(manager.staging_dir())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>()
+            };
+            // Root ignores directory modes, so there is nothing left to block on.
+            let leftovers = pruned();
+            assert!(manager.recover_if_managed().unwrap());
+            assert_eq!(manager.rollback().unwrap().version, version(2));
+
+            for path in leftovers {
+                let locked = path.join(BUNDLE).join("Contents/MacOS");
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert!(manager.recover_if_managed().unwrap());
+            assert!(pruned().is_empty());
+        }
     }
 }

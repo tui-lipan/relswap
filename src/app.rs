@@ -62,6 +62,9 @@ pub struct SelfTest {
     pub timeout: std::time::Duration,
 }
 
+#[cfg(test)]
+pub(crate) const ANY_UNIX_TEST_BUNDLE: &str = "relswap-any-unix-test.app";
+
 impl App {
     /// Unix payload basename, or `{name}.exe` on Windows targets.
     pub fn payload_name(&self, windows: bool) -> String {
@@ -84,7 +87,32 @@ impl App {
 
     /// Whether the current host activates this app as a macOS `.app` bundle directory.
     pub const fn uses_macos_bundle(&self) -> bool {
+        #[cfg(test)]
+        if self.activates_bundle_on_any_unix() {
+            return cfg!(unix);
+        }
         cfg!(target_os = "macos") && self.macos_bundle.is_some()
+    }
+
+    /// Whether this is the test app whose bundle counts as the host payload on every Unix target,
+    /// so the whole signed bundle lifecycle runs on Linux too.
+    #[cfg(test)]
+    pub(crate) const fn activates_bundle_on_any_unix(&self) -> bool {
+        let Some(bundle) = self.macos_bundle else {
+            return false;
+        };
+        let (bundle, expected) = (bundle.as_bytes(), ANY_UNIX_TEST_BUNDLE.as_bytes());
+        if bundle.len() != expected.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < bundle.len() {
+            if bundle[index] != expected[index] {
+                return false;
+            }
+            index += 1;
+        }
+        true
     }
 
     /// Relative executable path inside an immutable `versions/<v>/` directory on this host.
