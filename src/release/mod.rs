@@ -11,7 +11,7 @@ pub mod signature;
 pub mod target;
 
 pub use archive::{
-    ExtractedFiles, ExtractedPaths, ExtractedRelease, VerifiedArchive, VerifiedMember,
+    BundleFile, ExtractedFiles, ExtractedPaths, ExtractedRelease, VerifiedArchive, VerifiedMember,
     extract_archive, extract_archive_file, inspect_archive, verify_archive_bytes,
     verify_archive_file,
 };

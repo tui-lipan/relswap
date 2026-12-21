@@ -33,7 +33,7 @@ impl<D: Downloader> Installation<D> {
         // is refused by is one about state the caller does not have.
         fs_security::ensure_private_dir(&self.root)?;
         #[cfg(unix)]
-        if has_pointer && !has_install && !has_pending {
+        if !self.uses_active_file_pointer() && has_pointer && !has_install && !has_pending {
             // A command symlink is also a perfectly ordinary unmanaged user command.  Only a
             // canonical pointer into this private root is installation evidence; an unrelated
             // symlink must remain untouched and must not make an unmanaged check fail.
@@ -93,6 +93,13 @@ impl<D: Downloader> Installation<D> {
                     return Ok(true);
                 }
                 Some(pointer) if Some(pointer.clone()) == pending.from => {
+                    // For macOS bundle activation, a crash between swapping the `.app` directory
+                    // and writing `active` leaves `active` pointing at `from` while `command_path`
+                    // already holds `to`. Reconcile `command_path` back to `from` before clearing
+                    // the journal so the bundle and authoritative pointer always agree.
+                    if self.uses_bundle_activation() {
+                        let _ = self.reconcile_bundle_to_version(&pointer)?;
+                    }
                     self.remove_pending()?;
                     self.fault(FaultPoint::PendingRemoved)?;
                     self.sync_affected_parents()?;
@@ -178,6 +185,29 @@ impl<D: Downloader> Installation<D> {
         Ok(true)
     }
 
+    /// Make the `.app` bundle at the command path match the retained `expected` version, swapping a
+    /// fresh copy in when the bundle is missing (moved to the Trash) or holds other bytes (an older
+    /// DMG dragged over it). Returns whether the bundle had to be replaced.
+    pub(super) fn reconcile_bundle_to_version(&self, expected: &Version) -> Result<bool> {
+        let state = self.verify_final_version(expected, None)?;
+        let installed_payload = self
+            .command_path
+            .join("Contents")
+            .join("MacOS")
+            .join(self.app.host_payload_name());
+        let matches = verify_file_digest(
+            &installed_payload,
+            state.size,
+            &state.binary_sha256,
+            "installed bundle payload",
+        )
+        .is_ok();
+        if !matches {
+            self.swap_bundle_into_command_path(expected)?;
+        }
+        Ok(!matches)
+    }
+
     fn launcher_state_disagrees(
         &self,
         install: &InstallState,
@@ -252,7 +282,34 @@ impl<D: Downloader> Installation<D> {
             fs::remove_dir_all(path)?;
         }
         executable::sync_dir(&staging)?;
+        if self.uses_bundle_activation() {
+            self.cleanup_bundle_staging();
+        }
         Ok(())
+    }
+
+    fn cleanup_bundle_staging(&self) {
+        let Some(parent) = self.command_path.parent() else {
+            return;
+        };
+        let Some(bundle_name) = self.command_path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let prefix = format!(".{bundle_name}.relswap-");
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with(&prefix)
+                && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
     }
 
     #[cfg(windows)]

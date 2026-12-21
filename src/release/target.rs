@@ -63,6 +63,19 @@ impl Target {
         matches!(self, Self::X86_64PcWindowsMsvc)
     }
 
+    pub const fn is_macos(self) -> bool {
+        matches!(self, Self::X86_64AppleDarwin | Self::Aarch64AppleDarwin)
+    }
+
+    /// The macOS `.app` bundle directory name for this target, when configured on `app`.
+    pub const fn macos_bundle(self, app: &App) -> Option<&'static str> {
+        if self.is_macos() {
+            app.macos_bundle
+        } else {
+            None
+        }
+    }
+
     pub const fn archive_suffix(self) -> &'static str {
         if self.is_windows() { ".zip" } else { ".tar.gz" }
     }
@@ -106,11 +119,19 @@ impl Target {
 
     /// The canonical payload member path inside an archive.
     pub fn payload_path(self, app: &App, version: &Version) -> String {
-        format!(
-            "{}/{}",
-            self.root_name(app, version),
-            self.payload_name(app)
-        )
+        if let Some(bundle) = self.macos_bundle(app) {
+            format!(
+                "{}/{bundle}/Contents/MacOS/{}",
+                self.root_name(app, version),
+                self.payload_name(app)
+            )
+        } else {
+            format!(
+                "{}/{}",
+                self.root_name(app, version),
+                self.payload_name(app)
+            )
+        }
     }
 
     /// The canonical optional launcher member path inside a Windows archive.
@@ -235,6 +256,7 @@ mod tests {
         repository_url: "https://example.test/hyprmux/",
         trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
         windows_companions: &[],
+        macos_bundle: None,
         activation: ActivationStrategy::WindowsLauncher {
             launcher_name: "hyprmux-launcher.exe",
             protocol: 1,

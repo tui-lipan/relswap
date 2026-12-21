@@ -22,12 +22,22 @@ pub struct VerifiedMember {
     pub data: Vec<u8>,
 }
 
+/// A regular file inside an authenticated macOS `.app` bundle archive.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleFile {
+    /// Path relative to the `.app` bundle root (for example `"Contents/MacOS/rozi-desktop"`).
+    pub relative_path: String,
+    pub data: Vec<u8>,
+    pub mode: u32,
+}
+
 /// All expected members after an archive has been completely inspected and hashed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExtractedRelease {
     pub payload: VerifiedMember,
     pub launcher: Option<VerifiedMember>,
     pub companions: Vec<VerifiedMember>,
+    pub bundle_files: Vec<BundleFile>,
 }
 
 impl VerifiedMember {
@@ -113,6 +123,26 @@ pub fn extract_archive(
             ))
         })?;
     let payload_name = target.payload_name(app);
+    if let Some(bundle_name) = target.macos_bundle(app) {
+        validate_macos_bundle_name(bundle_name)?;
+        let bundle_dir = destination.join(bundle_name);
+        let result = extract_bundle_files(&bundle_dir, &release.bundle_files, &payload_name);
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&bundle_dir);
+        }
+        let payload = result?;
+        if !destination_handle.path_still_identifies_directory()? {
+            let _ = std::fs::remove_dir_all(&bundle_dir);
+            return Err(ReleaseError::archive(
+                "extraction destination pathname changed during extraction".to_string(),
+            ));
+        }
+        return Ok(ExtractedPaths {
+            payload,
+            launcher: None,
+            companions: Vec::new(),
+        });
+    }
     let launcher_name = if release.launcher.is_some() {
         Some(
             target
@@ -213,6 +243,18 @@ fn inspect_tar_gz(app: &App, bytes: &[u8], asset: &ReleaseAsset) -> Result<Extra
     let mut payload = None;
     let mut launcher = None;
     let mut root_seen = false;
+    let bundle_name = target.macos_bundle(app);
+    if let Some(bundle) = bundle_name {
+        validate_macos_bundle_name(bundle)?;
+    }
+    let bundle_root = bundle_name.map(|bundle| format!("{root}/{bundle}"));
+    let bundle_prefix = bundle_root.as_ref().map(|path| format!("{path}/"));
+    let bundle_info_plist = bundle_root
+        .as_ref()
+        .map(|path| format!("{path}/Contents/Info.plist"));
+    let mut bundle_root_seen = false;
+    let mut bundle_info_plist_seen = false;
+    let mut bundle_files = Vec::new();
     let expected_launcher = target.launcher_path(app, &version);
     let mut pending_long_name: Option<Vec<u8>> = None;
     let mut pending_long_link: Option<Vec<u8>> = None;
@@ -357,6 +399,9 @@ fn inspect_tar_gz(app: &App, bytes: &[u8], asset: &ReleaseAsset) -> Result<Extra
             if path == root {
                 root_seen = true;
             }
+            if bundle_root.as_deref() == Some(path.as_str()) {
+                bundle_root_seen = true;
+            }
             index += 1;
             continue;
         }
@@ -385,8 +430,22 @@ fn inspect_tar_gz(app: &App, bytes: &[u8], asset: &ReleaseAsset) -> Result<Extra
         } else {
             None
         };
+        let bundle_relative = bundle_prefix
+            .as_deref()
+            .and_then(|prefix| path.strip_prefix(prefix))
+            .map(str::to_string);
+        if bundle_root.as_deref() == Some(path.as_str()) {
+            return Err(ReleaseError::archive(format!(
+                "macOS app bundle root must be a directory: {path}"
+            )));
+        }
         let mut member_reader = archive.by_ref().take(declared_size);
-        let data = read_member_data(&mut member_reader, declared_size, expected.is_some(), &path)?;
+        let data = read_member_data(
+            &mut member_reader,
+            declared_size,
+            expected.is_some() || bundle_relative.is_some(),
+            &path,
+        )?;
         let padding = (512 - declared_size % 512) % 512;
         if padding != 0 {
             let mut padding_bytes = [0u8; 512];
@@ -404,19 +463,38 @@ fn inspect_tar_gz(app: &App, bytes: &[u8], asset: &ReleaseAsset) -> Result<Extra
                 )));
             }
         }
+        let header_mode = header.mode().unwrap_or_default();
         if let Some((expected_size, expected_hash, is_payload)) = expected {
-            if header.mode().unwrap_or_default() & 0o111 == 0 {
+            if header_mode & 0o111 == 0 {
                 return Err(ReleaseError::archive(format!(
                     "expected executable member is not executable: {path}"
                 )));
             }
             verify_bytes(&data, *expected_size, expected_hash, &path)?;
-            let member = VerifiedMember { path, data };
+            let member = VerifiedMember {
+                path: path.clone(),
+                data: data.clone(),
+            };
             if is_payload {
                 payload = Some(member);
             } else {
                 launcher = Some(member);
             }
+        }
+        if let Some(relative_path) = bundle_relative {
+            if bundle_info_plist.as_deref() == Some(path.as_str()) {
+                bundle_info_plist_seen = true;
+            }
+            let mode = if header_mode & 0o111 != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            bundle_files.push(BundleFile {
+                relative_path,
+                data,
+                mode,
+            });
         }
         index += 1;
     }
@@ -425,7 +503,21 @@ fn inspect_tar_gz(app: &App, bytes: &[u8], asset: &ReleaseAsset) -> Result<Extra
             "archive has no canonical root directory {root}"
         )));
     }
-    finish_members(app, payload, launcher, asset)
+    if let Some(bundle) = bundle_name {
+        if !bundle_root_seen && bundle_files.is_empty() {
+            return Err(ReleaseError::archive(format!(
+                "archive has no macOS app bundle {bundle}"
+            )));
+        }
+        if !bundle_info_plist_seen {
+            return Err(ReleaseError::archive(format!(
+                "macOS app bundle {bundle} lacks Contents/Info.plist"
+            )));
+        }
+    }
+    let mut extracted = finish_members(app, payload, launcher, asset)?;
+    extracted.bundle_files = bundle_files;
+    Ok(extracted)
 }
 
 fn inspect_zip(app: &App, bytes: &[u8], asset: &ReleaseAsset) -> Result<ExtractedRelease> {
@@ -671,7 +763,55 @@ fn finish_members(
         payload,
         launcher,
         companions: Vec::new(),
+        bundle_files: Vec::new(),
     })
+}
+
+pub(crate) fn validate_macos_bundle_name(bundle_name: &str) -> Result<()> {
+    if !executable::is_safe_basename(bundle_name, false) || !bundle_name.ends_with(".app") {
+        return Err(ReleaseError::invalid(format!(
+            "invalid macOS bundle name: {bundle_name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_bundle_files(
+    bundle_dir: &Path,
+    files: &[BundleFile],
+    payload_name: &str,
+) -> Result<PathBuf> {
+    if files.is_empty() {
+        return Err(ReleaseError::archive("macOS app bundle archive is empty"));
+    }
+    executable::ensure_directory_tree(bundle_dir).map_err(|error| {
+        ReleaseError::archive(format!(
+            "could not create macOS app bundle {}: {error}",
+            bundle_dir.display()
+        ))
+    })?;
+    for file in files {
+        let relative = Path::new(&file.relative_path);
+        let parent = relative
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| bundle_dir.join(parent))
+            .unwrap_or_else(|| bundle_dir.to_path_buf());
+        let filename = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                ReleaseError::archive(format!("invalid bundle member {}", file.relative_path))
+            })?;
+        executable::create_new_file_in_directory(&parent, filename, &file.data, Some(file.mode))
+            .map_err(|error| {
+                ReleaseError::archive(format!(
+                    "could not extract bundle member {}: {error}",
+                    file.relative_path
+                ))
+            })?;
+    }
+    Ok(bundle_dir.join("Contents").join("MacOS").join(payload_name))
 }
 
 fn validate_member_name(raw: &[u8], root: &str, index: usize) -> Result<String> {
@@ -1117,6 +1257,7 @@ mod tests {
         repository_url: "https://example.test/hyprmux/",
         trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
         windows_companions: &[],
+        macos_bundle: None,
         activation: ActivationStrategy::WindowsLauncher {
             launcher_name: "hyprmux-launcher.exe",
             protocol: 1,
@@ -1777,5 +1918,148 @@ mod tests {
         .with_launcher(&TEST_APP, &version, target, 1, 3, sha256_bytes(b"run"));
         traversal_asset.archive_size = traversal.len() as u64;
         assert!(inspect_archive(&TEST_APP, &traversal, &traversal_asset).is_err());
+    }
+
+    #[test]
+    fn macos_bundle_archive_extracts_full_app_and_preserves_modes() {
+        const BUNDLE_APP: App = App {
+            name: "rozi-desktop",
+            version: "1.2.3",
+            repository_url: "https://example.test/rozi/",
+            trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
+            windows_companions: &[],
+            macos_bundle: Some("rozi.app"),
+            activation: ActivationStrategy::UnixSymlink,
+            self_test: None,
+        };
+        let version = semver::Version::parse("1.2.3").unwrap();
+        let target = Target::Aarch64AppleDarwin;
+        let root = target.root_name(&BUNDLE_APP, &version);
+        let payload_bytes = b"#!/bin/sh\necho rozi 1.2.3\n";
+        let cli_bytes = b"#!/bin/sh\necho cli 1.2.3\n";
+        let plist_bytes = b"<plist><dict/></plist>";
+        let sig_bytes = b"code-resources";
+
+        let build_bundle_tar = |include_plist: bool| -> Vec<u8> {
+            let mut buffer = Vec::new();
+            {
+                let encoder = GzEncoder::new(&mut buffer, Compression::fast());
+                let mut builder = Builder::new(encoder);
+                append_test_root(&mut builder, &root);
+                for dir in [
+                    format!("{root}/rozi.app"),
+                    format!("{root}/rozi.app/Contents"),
+                    format!("{root}/rozi.app/Contents/MacOS"),
+                    format!("{root}/rozi.app/Contents/_CodeSignature"),
+                ] {
+                    append_test_root(&mut builder, &dir);
+                }
+                let mut append_file = |path: &str, bytes: &[u8], mode: u32| {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(bytes.len() as u64);
+                    header.set_mode(mode);
+                    header.set_cksum();
+                    builder
+                        .append_data(&mut header, path, Cursor::new(bytes))
+                        .unwrap();
+                };
+                if include_plist {
+                    append_file(
+                        &format!("{root}/rozi.app/Contents/Info.plist"),
+                        plist_bytes,
+                        0o644,
+                    );
+                }
+                append_file(
+                    &format!("{root}/rozi.app/Contents/MacOS/rozi-desktop"),
+                    payload_bytes,
+                    0o755,
+                );
+                append_file(
+                    &format!("{root}/rozi.app/Contents/MacOS/rozi"),
+                    cli_bytes,
+                    0o755,
+                );
+                append_file(
+                    &format!("{root}/rozi.app/Contents/_CodeSignature/CodeResources"),
+                    sig_bytes,
+                    0o644,
+                );
+                builder.into_inner().unwrap().finish().unwrap();
+            }
+            buffer
+        };
+
+        let archive = build_bundle_tar(true);
+        let asset = ReleaseAsset::new(
+            &BUNDLE_APP,
+            &version,
+            target,
+            archive.len() as u64,
+            sha256_bytes(&archive),
+            payload_bytes.len() as u64,
+            sha256_bytes(payload_bytes),
+        );
+        let destination = test_temp_dir().join(format!(
+            "relswap-macos-bundle-extract-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&destination);
+        std::fs::create_dir_all(&destination).unwrap();
+
+        let extracted = extract_archive(&BUNDLE_APP, &archive, &asset, &destination).unwrap();
+        assert_eq!(
+            extracted.payload,
+            destination.join("rozi.app/Contents/MacOS/rozi-desktop")
+        );
+        assert_eq!(std::fs::read(&extracted.payload).unwrap(), payload_bytes);
+        assert_eq!(
+            std::fs::read(destination.join("rozi.app/Contents/MacOS/rozi")).unwrap(),
+            cli_bytes
+        );
+        assert_eq!(
+            std::fs::read(destination.join("rozi.app/Contents/Info.plist")).unwrap(),
+            plist_bytes
+        );
+        assert_eq!(
+            std::fs::read(destination.join("rozi.app/Contents/_CodeSignature/CodeResources"))
+                .unwrap(),
+            sig_bytes
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let desktop_mode = std::fs::metadata(&extracted.payload)
+                .unwrap()
+                .permissions()
+                .mode();
+            let cli_mode = std::fs::metadata(destination.join("rozi.app/Contents/MacOS/rozi"))
+                .unwrap()
+                .permissions()
+                .mode();
+            let plist_mode = std::fs::metadata(destination.join("rozi.app/Contents/Info.plist"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(desktop_mode & 0o111, 0);
+            assert_ne!(cli_mode & 0o111, 0);
+            assert_eq!(plist_mode & 0o111, 0);
+        }
+        let _ = std::fs::remove_dir_all(&destination);
+
+        // A macOS bundle archive missing Contents/Info.plist must be rejected.
+        let missing_plist = build_bundle_tar(false);
+        let missing_asset = ReleaseAsset::new(
+            &BUNDLE_APP,
+            &version,
+            target,
+            missing_plist.len() as u64,
+            sha256_bytes(&missing_plist),
+            payload_bytes.len() as u64,
+            sha256_bytes(payload_bytes),
+        );
+        let error = inspect_archive(&BUNDLE_APP, &missing_plist, &missing_asset).unwrap_err();
+        assert!(error.to_string().contains("Info.plist"), "{error}");
     }
 }

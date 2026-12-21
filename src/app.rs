@@ -17,6 +17,12 @@ pub struct App {
     pub trust_anchor: &'static [u8],
     /// Exact archive basenames of Windows files installed beside the payload.
     pub windows_companions: &'static [&'static str],
+    /// Optional macOS `.app` bundle directory name (for example `Some("rozi.app")`).
+    ///
+    /// When set, macOS targets archive and install `<bundle>/Contents/MacOS/<name>` as an
+    /// immutable `.app` bundle directory and activate it by atomically swapping the bundle at
+    /// `command_path` instead of managing a Unix symlink to a bare binary.
+    pub macos_bundle: Option<&'static str>,
     /// How the stable command path is activated on each OS.
     pub activation: ActivationStrategy,
     /// Optional pre-activation probe executed after verification and before the pointer switch.
@@ -69,6 +75,28 @@ impl App {
     /// Payload basename for the host this binary was compiled for.
     pub fn host_payload_name(&self) -> String {
         self.payload_name(cfg!(windows))
+    }
+
+    /// Configured macOS `.app` bundle directory name, when any.
+    pub const fn macos_bundle_name(&self) -> Option<&'static str> {
+        self.macos_bundle
+    }
+
+    /// Whether the current host activates this app as a macOS `.app` bundle directory.
+    pub const fn uses_macos_bundle(&self) -> bool {
+        cfg!(target_os = "macos") && self.macos_bundle.is_some()
+    }
+
+    /// Relative executable path inside an immutable `versions/<v>/` directory on this host.
+    pub fn host_payload_relative_path(&self) -> std::path::PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Some(bundle) = self.macos_bundle {
+            return std::path::PathBuf::from(bundle)
+                .join("Contents")
+                .join("MacOS")
+                .join(self.host_payload_name());
+        }
+        std::path::PathBuf::from(self.host_payload_name())
     }
 
     /// Windows launcher filename when [`ActivationStrategy::WindowsLauncher`] is configured.
