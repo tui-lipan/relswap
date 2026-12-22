@@ -27,7 +27,6 @@ const STAGING_DIR: &str = ".staging";
 const LOCK_FILE: &str = ".lock";
 const INSTALL_FILE: &str = "install.json";
 const PENDING_FILE: &str = "pending-activation.json";
-#[cfg(windows)]
 const ACTIVE_FILE: &str = "active";
 #[cfg(windows)]
 const BIN_DIR: &str = "bin";
@@ -35,6 +34,9 @@ const MANIFEST_FILE: &str = "release.json";
 const SIGNATURE_FILE: &str = "release.signatures.json";
 const VERSION_FILE: &str = "version.json";
 const COMPANION_ARCHIVE: &str = "companions.zip";
+const BUNDLE_ARCHIVE: &str = "bundle.tar.gz";
+/// Names a pruned version waiting for deletion in the staging directory.
+const PRUNE_PREFIX: &str = "prune-";
 #[cfg(windows)]
 const LAUNCHER_CREATED_MARKER: &str = ".launcher-created";
 
@@ -255,6 +257,9 @@ pub struct Installation<D = UreqDownloader> {
     /// `None` means production verification through the caller's compiled trust anchor.  `Some`
     /// exists only as an explicit test/tooling seam and is never read from process environment.
     trusted_keys: Option<Vec<release::TrustedKey>>,
+    /// Allow adopting an already-present app bundle (macOS) or installer-placed launcher (Windows)
+    /// at `command_path` when transitioning an external desktop install into managed updates.
+    adopt_existing_command: bool,
 }
 
 /// Short name suitable for callers that think in terms of a manager rather than an installation.
@@ -279,6 +284,7 @@ impl<D: Downloader> Installation<D> {
             downloader,
             fault: Arc::new(fault),
             trusted_keys: None,
+            adopt_existing_command: false,
         }
     }
 
@@ -299,6 +305,13 @@ impl<D: Downloader> Installation<D> {
         self
     }
 
+    /// Allow adopting an existing `.app` bundle (on macOS) or installer-owned launcher (on Windows)
+    /// at `command_path` instead of refusing to touch an unmanaged path.
+    pub fn with_adopt_existing(mut self, adopt: bool) -> Self {
+        self.adopt_existing_command = adopt;
+        self
+    }
+
     pub fn app(&self) -> &'static App {
         self.app
     }
@@ -311,11 +324,53 @@ impl<D: Downloader> Installation<D> {
         &self.command_path
     }
 
+    /// Return the current descriptive installation state, if this installation is managed.
+    pub fn current_state(&self) -> Result<Option<InstallState>> {
+        if !lexists(&self.root)? {
+            return Ok(None);
+        }
+        self.read_install_state()
+    }
+
+    /// Return the sorted list of canonical version directories currently retained under `versions/`.
+    pub fn installed_versions(&self) -> Result<Vec<Version>> {
+        let versions_dir = self.versions_dir();
+        if !lexists(&versions_dir)? {
+            return Ok(Vec::new());
+        }
+        let mut versions = Vec::new();
+        for entry in fs::read_dir(&versions_dir)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|name| name.to_str())
+                && let Ok(version) = parse_canonical_version(name)
+            {
+                versions.push(version);
+            }
+        }
+        versions.sort();
+        Ok(versions)
+    }
+
+    pub(super) fn uses_bundle_activation(&self) -> bool {
+        self.app.uses_macos_bundle()
+    }
+
+    pub(super) fn uses_active_file_pointer(&self) -> bool {
+        cfg!(windows) || self.uses_bundle_activation()
+    }
+
     fn validate_configuration(&self) -> Result<()> {
         if !executable::is_safe_basename(self.app.name, cfg!(windows)) {
             return Err(InstallError::Invalid(
                 "application name must be a plain platform-safe basename".into(),
             ));
+        }
+        if let Some(bundle) = self.app.macos_bundle {
+            release::archive::validate_macos_bundle_name(bundle)?;
         }
         #[cfg(windows)]
         let launcher_name = {
@@ -334,29 +389,9 @@ impl<D: Downloader> Installation<D> {
     }
 
     fn read_pointer_unlocked(&self) -> Result<Option<Version>> {
-        #[cfg(unix)]
-        {
-            let Some(target) = executable::read_symlink(&self.command_path)? else {
-                return Ok(None);
-            };
-            if !target.is_absolute() {
-                return Err(InstallError::Invalid(
-                    "managed command symlink must contain an absolute payload path".into(),
-                ));
-            }
-            let version =
-                parse_pointer_version(&self.root, &target, &self.app.host_payload_name())?;
-            if !same_path(&target, &self.payload_path(&version)) {
-                return Err(InstallError::Invalid(
-                    "managed command symlink points outside the current installation".into(),
-                ));
-            }
-            Ok(Some(version))
-        }
-        #[cfg(windows)]
-        {
+        if self.uses_active_file_pointer() {
             let path = self.active_path();
-            match fs::symlink_metadata(&path) {
+            return match fs::symlink_metadata(&path) {
                 Ok(metadata)
                     if metadata.file_type().is_symlink()
                         || executable::is_reparse_point(&path)?
@@ -376,11 +411,37 @@ impl<D: Downloader> Installation<D> {
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error.into()),
+            };
+        }
+        #[cfg(unix)]
+        {
+            let Some(target) = executable::read_symlink(&self.command_path)? else {
+                return Ok(None);
+            };
+            if !target.is_absolute() {
+                return Err(InstallError::Invalid(
+                    "managed command symlink must contain an absolute payload path".into(),
+                ));
             }
+            let version =
+                parse_pointer_version(&self.root, &target, &self.app.host_payload_name())?;
+            if !same_path(&target, &self.payload_path(&version)) {
+                return Err(InstallError::Invalid(
+                    "managed command symlink points outside the current installation".into(),
+                ));
+            }
+            Ok(Some(version))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(None)
         }
     }
 
     fn pointer_path_exists(&self) -> Result<bool> {
+        if self.uses_active_file_pointer() {
+            return Ok(lexists(&self.active_path())?);
+        }
         #[cfg(unix)]
         {
             match fs::symlink_metadata(&self.command_path) {
@@ -389,9 +450,9 @@ impl<D: Downloader> Installation<D> {
                 Err(error) => Err(error.into()),
             }
         }
-        #[cfg(windows)]
+        #[cfg(not(unix))]
         {
-            Ok(lexists(&self.active_path())?)
+            Ok(false)
         }
     }
 
@@ -561,8 +622,27 @@ impl<D: Downloader> Installation<D> {
         self.versions_dir().join(version.to_string())
     }
 
+    fn payload_relative_path(&self) -> PathBuf {
+        if self.uses_bundle_activation()
+            && let Some(bundle) = self.app.macos_bundle
+        {
+            return PathBuf::from(bundle)
+                .join("Contents")
+                .join("MacOS")
+                .join(self.app.host_payload_name());
+        }
+        PathBuf::from(self.app.host_payload_name())
+    }
+
     fn payload_path(&self, version: &Version) -> PathBuf {
-        self.version_dir(version).join(self.app.host_payload_name())
+        self.version_dir(version).join(self.payload_relative_path())
+    }
+
+    fn bundle_dir(&self, version: &Version) -> Option<PathBuf> {
+        self.uses_bundle_activation()
+            .then_some(self.app.macos_bundle)
+            .flatten()
+            .map(|bundle| self.version_dir(version).join(bundle))
     }
 
     fn version_manifest_path(&self, version: &Version) -> PathBuf {
@@ -581,7 +661,6 @@ impl<D: Downloader> Installation<D> {
         self.root.join(PENDING_FILE)
     }
 
-    #[cfg(windows)]
     fn active_path(&self) -> PathBuf {
         self.root.join(ACTIVE_FILE)
     }
@@ -995,6 +1074,7 @@ mod tests {
         repository_url: "https://github.com/Razuer/hyprmux/",
         trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
         windows_companions: &[],
+        macos_bundle: None,
         activation: ActivationStrategy::WindowsLauncher {
             launcher_name: "hyprmux-launcher.exe",
             protocol: 1,
@@ -1270,6 +1350,16 @@ mod tests {
     #[derive(Default)]
     struct FixtureDownloader {
         responses: Mutex<HashMap<String, release::DownloadResponse>>,
+    }
+
+    impl FixtureDownloader {
+        fn add(&self, url: String, bytes: Vec<u8>) {
+            let parsed = Url::parse(&url).unwrap();
+            self.responses.lock().unwrap().insert(
+                url,
+                release::DownloadResponse::new(parsed.clone(), parsed, Vec::new(), bytes),
+            );
+        }
     }
 
     impl Downloader for FixtureDownloader {
@@ -1786,6 +1876,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: SELF_TEST,
         };
@@ -1810,6 +1901,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: SELF_TEST,
         };
@@ -1837,6 +1929,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: SELF_TEST,
         };
@@ -1868,6 +1961,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: Some(crate::SelfTest {
                 args: &[],
@@ -1901,6 +1995,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: Some(crate::SelfTest {
                 args: &[],
@@ -1940,6 +2035,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: SELF_TEST,
         };
@@ -1973,6 +2069,7 @@ mod tests {
             repository_url: "https://example.test/",
             trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::UnixSymlink,
             self_test: SELF_TEST,
         };
@@ -2015,5 +2112,469 @@ mod tests {
         ];
         assert_eq!(points.len(), 12);
         assert_ne!(points[0], points[11]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_versions_keeps_active_previous_and_pinned_versions() {
+        let v1 = Version::parse("1.0.0").unwrap();
+        let v2 = Version::parse("1.1.0").unwrap();
+        let v3 = Version::parse("1.2.0").unwrap();
+        let v4 = Version::parse("1.3.0").unwrap();
+        let root = test_temp_dir().join(format!("relswap-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let command = root.join("bin/hyprmux");
+
+        let downloader = FixtureDownloader::default();
+        let mut trusted = None;
+        for version in [&v1, &v2, &v3, &v4] {
+            let (metadata, key, archive) = signed_fixture(version);
+            trusted = Some(key);
+            let target = Target::current().unwrap();
+            let base = format!("https://github.com/Razuer/hyprmux/releases/download/v{version}/");
+            downloader.add(
+                format!("{base}{}", TEST_APP.metadata_filename()),
+                metadata.manifest_bytes,
+            );
+            downloader.add(
+                format!("{base}{}", TEST_APP.signature_filename()),
+                metadata.signature_bytes,
+            );
+            downloader.add(
+                format!("{base}{}", target.archive_name(&TEST_APP, version)),
+                archive,
+            );
+        }
+
+        let manager = Installation::new(&TEST_APP, &root, &command, downloader, NoFaultInjector)
+            .with_trusted_keys(vec![trusted.unwrap()]);
+
+        // Unmanaged root prunes nothing and creates no files.
+        assert!(manager.prune_versions(&[]).unwrap().is_empty());
+        assert!(!root.exists());
+
+        for version in [&v1, &v2, &v3, &v4] {
+            assert!(manager.install_version(version.clone()).unwrap().changed);
+        }
+        assert_eq!(
+            manager.installed_versions().unwrap(),
+            vec![v1.clone(), v2.clone(), v3.clone(), v4.clone()]
+        );
+
+        // Active is v4, previous is v3, v1 is pinned (e.g. running server). Only v2 is removed.
+        let removed = manager.prune_versions(std::slice::from_ref(&v1)).unwrap();
+        assert_eq!(removed, vec![v2.clone()]);
+        assert_eq!(
+            manager.installed_versions().unwrap(),
+            vec![v1.clone(), v3.clone(), v4.clone()]
+        );
+
+        // Rollback to previous (v3) still works cleanly after pruning.
+        assert_eq!(manager.rollback().unwrap().version, v3);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Taking over an installer's launcher from another release must survive an interruption
+    /// after the version directory is in place.
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_adoption_of_a_foreign_launcher_can_be_retried() {
+        let version = Version::parse("1.2.3").unwrap();
+        let root = test_temp_dir().join(format!("relswap-adopt-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let command = root.join("bin/hyprmux.exe");
+        fs_security::ensure_private_dir(&root).unwrap();
+        fs_security::ensure_private_dir(&root.join("bin")).unwrap();
+        fs::write(&command, b"launcher from another release").unwrap();
+
+        let manager = |stop_at: Option<FaultPoint>| {
+            let (metadata, key, archive) = signed_fixture(&version);
+            let downloader = FixtureDownloader::default();
+            let base = metadata.release_base.to_string();
+            let archive_name = Target::current().unwrap().archive_name(&TEST_APP, &version);
+            for (name, bytes) in [
+                (TEST_APP.metadata_filename(), metadata.manifest_bytes),
+                (TEST_APP.signature_filename(), metadata.signature_bytes),
+                (archive_name, archive),
+            ] {
+                downloader.add(format!("{base}{name}"), bytes);
+            }
+            Installation::new(&TEST_APP, &root, &command, downloader, move |point| {
+                if Some(point) == stop_at {
+                    Err(io::Error::other("simulated interruption"))
+                } else {
+                    Ok(())
+                }
+            })
+            .with_trusted_keys(vec![key])
+            .with_adopt_existing(true)
+        };
+        assert!(
+            manager(Some(FaultPoint::VersionRenamed))
+                .install_version(version.clone())
+                .is_err()
+        );
+        assert!(
+            manager(None)
+                .install_version(version.clone())
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            fs::read(&command).unwrap(),
+            b"launcher from another release"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod bundles {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const BUNDLE: &str = crate::app::ANY_UNIX_TEST_BUNDLE;
+        const MAIN: &str = "Contents/MacOS/demo-desktop";
+        const SIBLING: &str = "Contents/MacOS/demo";
+
+        static APP: App = App {
+            name: "demo-desktop",
+            version: "1.0.0",
+            repository_url: "https://github.com/tui-lipan/demo/",
+            trust_anchor: br#"{"schema_version":1,"keys":[]}"#,
+            windows_companions: &[],
+            macos_bundle: Some(BUNDLE),
+            activation: ActivationStrategy::UnixSymlink,
+            self_test: None,
+        };
+
+        fn version(major: u64) -> Version {
+            Version::new(major, 0, 0)
+        }
+
+        fn main_bytes(version: &Version) -> Vec<u8> {
+            format!("desktop {version}").into_bytes()
+        }
+
+        fn archive(target: Target, version: &Version) -> Vec<u8> {
+            let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+            let root = target.root_name(&APP, version);
+            for dir in ["", BUNDLE] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("{root}/{dir}"), io::empty())
+                    .unwrap();
+            }
+            for (path, bytes, mode) in [
+                ("Contents/Info.plist", b"<plist/>".to_vec(), 0o644),
+                (MAIN, main_bytes(version), 0o755),
+                (SIBLING, format!("cli {version}").into_bytes(), 0o755),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                builder
+                    .append_data(
+                        &mut header,
+                        format!("{root}/{BUNDLE}/{path}"),
+                        Cursor::new(bytes),
+                    )
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap()
+        }
+
+        /// A temporary `Applications` directory, a managed root, and signed releases 1.0.0 to 3.0.0.
+        struct Lab {
+            root: PathBuf,
+            app: PathBuf,
+        }
+
+        impl Lab {
+            fn new(name: &str) -> Self {
+                let root =
+                    test_temp_dir().join(format!("relswap-bundle-{name}-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&root);
+                fs::create_dir_all(root.join("Applications")).unwrap();
+                let app = root.join("Applications").join(BUNDLE);
+                Self { root, app }
+            }
+
+            fn manager_with<F: FaultInjector + 'static>(
+                &self,
+                fault: F,
+            ) -> Installation<FixtureDownloader> {
+                let target = Target::current().unwrap();
+                let signing = ed25519_dalek::SigningKey::from_bytes(&[23; 32]);
+                let downloader = FixtureDownloader::default();
+                for version in [version(1), version(2), version(3)] {
+                    let archive = archive(target, &version);
+                    let payload = main_bytes(&version);
+                    let asset = ReleaseAsset::new(
+                        &APP,
+                        &version,
+                        target,
+                        archive.len() as u64,
+                        release::sha256_bytes(&archive),
+                        payload.len() as u64,
+                        release::sha256_bytes(&payload),
+                    );
+                    let manifest = ReleaseManifest::new(
+                        &APP,
+                        version.clone(),
+                        "2026-08-02T12:00:00Z",
+                        "2099-08-02T12:00:00Z",
+                        BTreeMap::from([(target, asset)]),
+                    )
+                    .unwrap()
+                    .to_bytes(&APP)
+                    .unwrap();
+                    let signature =
+                        sign_manifest_bytes(&manifest, "bundle-test", &signing).unwrap();
+                    let base = format!("{}releases/download/v{version}/", APP.repository_url);
+                    for (name, bytes) in [
+                        (APP.metadata_filename(), manifest),
+                        (APP.signature_filename(), signature),
+                        (target.archive_name(&APP, &version), archive),
+                    ] {
+                        downloader.add(format!("{base}{name}"), bytes);
+                    }
+                }
+                Installation::new(
+                    &APP,
+                    self.root.join("managed"),
+                    &self.app,
+                    downloader,
+                    fault,
+                )
+                .with_trusted_keys(vec![TrustedKey::ed25519(
+                    "bundle-test",
+                    signing.verifying_key().to_bytes(),
+                )])
+            }
+
+            fn manager(&self) -> Installation<FixtureDownloader> {
+                self.manager_with(NoFaultInjector)
+            }
+
+            fn installed(&self, path: &str) -> String {
+                fs::read_to_string(self.app.join(path)).unwrap()
+            }
+
+            /// Leave the state of a process that died after placing `to` and before writing
+            /// `active`.
+            fn crash_before_active(&self, from: Option<Version>, to: &Version) {
+                let manager = self.manager();
+                manager
+                    .write_pending(&PendingActivation {
+                        schema_version: STATE_SCHEMA_VERSION,
+                        from,
+                        to: to.clone(),
+                        transaction_id: "c".repeat(64),
+                    })
+                    .unwrap();
+                manager.swap_bundle_into_command_path(to).unwrap();
+            }
+        }
+
+        impl Drop for Lab {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn install_update_and_rollback_replace_the_whole_bundle() {
+            let lab = Lab::new("lifecycle");
+            let manager = lab.manager();
+            for version in [version(1), version(2)] {
+                assert!(manager.install_version(version.clone()).unwrap().changed);
+                assert_eq!(lab.installed(MAIN), format!("desktop {version}"));
+                assert_eq!(lab.installed(SIBLING), format!("cli {version}"));
+            }
+            assert_eq!(manager.rollback().unwrap().version, version(1));
+            assert_eq!(lab.installed(SIBLING), "cli 1.0.0");
+            assert_eq!(manager.read_pointer_unlocked().unwrap(), Some(version(1)));
+        }
+
+        #[test]
+        fn an_activated_bundle_opens_for_every_account() {
+            let lab = Lab::new("modes");
+            lab.manager().install_version(version(1)).unwrap();
+            for (path, expected) in [
+                ("", 0o755),
+                ("Contents", 0o755),
+                ("Contents/MacOS", 0o755),
+                (MAIN, 0o755),
+                ("Contents/Info.plist", 0o644),
+            ] {
+                let mode = fs::metadata(lab.app.join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, expected, "{path:?}");
+            }
+        }
+
+        #[test]
+        fn an_existing_bundle_is_replaced_only_with_adoption() {
+            let lab = Lab::new("adopt");
+            fs::create_dir_all(lab.app.join("Contents/MacOS")).unwrap();
+            fs::write(lab.app.join("Contents/Info.plist"), b"<plist>dmg</plist>").unwrap();
+            fs::write(lab.app.join(MAIN), b"dmg").unwrap();
+            assert!(lab.manager().install_version(version(1)).is_err());
+            assert_eq!(lab.installed(MAIN), "dmg");
+            lab.manager()
+                .with_adopt_existing(true)
+                .install_version(version(1))
+                .unwrap();
+            assert_eq!(lab.installed(MAIN), "desktop 1.0.0");
+        }
+
+        #[test]
+        fn reinstalling_restores_a_missing_replaced_or_damaged_bundle() {
+            let lab = Lab::new("restore");
+            let manager = lab.manager();
+            manager.install_version(version(1)).unwrap();
+            assert!(!manager.install_version(version(1)).unwrap().changed);
+
+            fs::write(lab.app.join(MAIN), b"older dmg").unwrap();
+            assert!(manager.install_version(version(1)).unwrap().changed);
+            fs::remove_file(lab.app.join(SIBLING)).unwrap();
+            assert!(manager.install_version(version(1)).unwrap().changed);
+            assert_eq!(lab.installed(SIBLING), "cli 1.0.0");
+            fs::remove_dir_all(&lab.app).unwrap();
+            assert!(manager.install_version(version(1)).unwrap().changed);
+            assert_eq!(lab.installed(MAIN), "desktop 1.0.0");
+        }
+
+        #[test]
+        fn rollback_refuses_a_retained_bundle_with_any_damaged_file() {
+            let lab = Lab::new("damaged");
+            let manager = lab.manager();
+            manager.install_version(version(1)).unwrap();
+            manager.install_version(version(2)).unwrap();
+            fs::write(
+                manager.bundle_dir(&version(1)).unwrap().join(SIBLING),
+                b"damaged",
+            )
+            .unwrap();
+            let error = manager.rollback().unwrap_err().to_string();
+            assert!(error.contains("differs from its signed archive"), "{error}");
+            assert_eq!(lab.installed(SIBLING), "cli 2.0.0");
+        }
+
+        #[test]
+        fn a_first_install_stopped_before_active_is_finished_by_recovery() {
+            let lab = Lab::new("first-crash");
+            // Stop once the version directory exists, then place the bundle as activation would.
+            lab.manager_with(|point: FaultPoint| match point {
+                FaultPoint::VersionRenamed => Err(io::Error::other("simulated power loss")),
+                _ => Ok(()),
+            })
+            .install_version(version(1))
+            .unwrap_err();
+            lab.crash_before_active(None, &version(1));
+
+            let manager = lab.manager();
+            assert!(manager.recover_if_managed().unwrap());
+            let state = manager.current_state().unwrap().unwrap();
+            assert_eq!(state.active, Some(version(1)));
+            assert_eq!(state.previous, None);
+            assert!(!manager.pending_path().exists());
+            assert!(manager.install_version(version(2)).unwrap().changed);
+        }
+
+        #[test]
+        fn a_first_install_stopped_before_the_swap_leaves_the_other_bundle_alone() {
+            let lab = Lab::new("first-crash-early");
+            fs::create_dir_all(lab.app.join("Contents/MacOS")).unwrap();
+            fs::write(lab.app.join("Contents/Info.plist"), b"<plist>dmg</plist>").unwrap();
+            fs::write(lab.app.join(MAIN), b"dmg").unwrap();
+            lab.manager_with(|point: FaultPoint| match point {
+                FaultPoint::PendingWritten => Err(io::Error::other("simulated power loss")),
+                _ => Ok(()),
+            })
+            .with_adopt_existing(true)
+            .install_version(version(1))
+            .unwrap_err();
+
+            let manager = lab.manager();
+            assert!(!manager.recover_if_managed().unwrap());
+            assert_eq!(lab.installed(MAIN), "dmg");
+            assert_eq!(manager.read_pointer_unlocked().unwrap(), None);
+        }
+
+        #[test]
+        fn an_interrupted_update_recovers_the_bundle_that_active_names() {
+            let lab = Lab::new("update-crash");
+            let manager = lab.manager();
+            manager.install_version(version(1)).unwrap();
+            manager.install_version(version(2)).unwrap();
+            manager.rollback().unwrap();
+
+            // Before `active` moved: back to 1.0.0, and leftover bundle copies are removed.
+            lab.crash_before_active(Some(version(1)), &version(2));
+            let stale = lab
+                .root
+                .join("Applications")
+                .join(format!(".{BUNDLE}.relswap-stale"));
+            fs::create_dir_all(&stale).unwrap();
+            assert!(manager.recover_if_managed().unwrap());
+            assert_eq!(lab.installed(MAIN), "desktop 1.0.0");
+            assert!(!stale.exists());
+            assert!(!manager.pending_path().exists());
+
+            // After `active` moved: forward to 2.0.0.
+            lab.manager_with(|point: FaultPoint| match point {
+                FaultPoint::PointerSwitched => Err(io::Error::other("simulated power loss")),
+                _ => Ok(()),
+            })
+            .install_version(version(2))
+            .unwrap_err();
+            assert!(manager.recover_if_managed().unwrap());
+            let state = manager.current_state().unwrap().unwrap();
+            assert_eq!(state.active, Some(version(2)));
+            assert_eq!(state.previous, Some(version(1)));
+            assert_eq!(lab.installed(MAIN), "desktop 2.0.0");
+        }
+
+        #[test]
+        fn a_pruned_version_that_cannot_be_deleted_blocks_nothing() {
+            let lab = Lab::new("prune");
+            let manager = lab.manager();
+            for version in [version(1), version(2), version(3)] {
+                manager.install_version(version).unwrap();
+            }
+            // A read-only directory stands in for a file Windows keeps because it is running.
+            let locked = manager
+                .bundle_dir(&version(1))
+                .unwrap()
+                .join("Contents/MacOS");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+            assert_eq!(manager.prune_versions(&[]).unwrap(), vec![version(1)]);
+
+            let pruned = || {
+                fs::read_dir(manager.staging_dir())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>()
+            };
+            // Root ignores directory modes, so there is nothing left to block on.
+            let leftovers = pruned();
+            assert!(manager.recover_if_managed().unwrap());
+            assert_eq!(manager.rollback().unwrap().version, version(2));
+
+            for path in leftovers {
+                let locked = path.join(BUNDLE).join("Contents/MacOS");
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert!(manager.recover_if_managed().unwrap());
+            assert!(pruned().is_empty());
+        }
     }
 }

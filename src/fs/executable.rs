@@ -91,6 +91,169 @@ pub fn resolve_launcher_v1_payload(
         .join(payload_name))
 }
 
+/// Resolve a Windows launcher target that prefers a managed `active` version when it is at least as
+/// new as an installer-owned `seed` directory, and falls back to `seed` on a fresh installer run
+/// or after a newer installer upgrades `seed` past `active`.
+pub fn resolve_launcher_v1_with_seed(
+    launcher: &Path,
+    active: Option<&[u8]>,
+    seed_dir: &str,
+    seed_version: Option<&[u8]>,
+    payload_name: &str,
+) -> io::Result<PathBuf> {
+    if !is_safe_basename(seed_dir, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "seed directory name must be a plain basename",
+        ));
+    }
+    if !is_safe_basename(payload_name, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "managed payload name must be a plain basename",
+        ));
+    }
+    let parse_selector = |bytes: &[u8], label: &str| -> io::Result<semver::Version> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{label} is not UTF-8"))
+        })?;
+        if raw.is_empty() || raw.len() > 128 || raw.trim() != raw {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} must contain only a canonical semantic version"),
+            ));
+        }
+        let version = semver::Version::parse(raw).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} does not contain a semantic version: {error}"),
+            )
+        })?;
+        if version.to_string() != raw {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} version is not canonical"),
+            ));
+        }
+        Ok(version)
+    };
+    let active_version = active
+        .map(|bytes| parse_selector(bytes, "active"))
+        .transpose()?;
+    let seed_ver = seed_version
+        .map(|bytes| parse_selector(bytes, "seed version"))
+        .transpose()?;
+    if let Some(active_ver) = active_version
+        && seed_ver.as_ref().is_none_or(|seed| active_ver >= *seed)
+    {
+        return resolve_launcher_v1_payload(
+            launcher,
+            active_ver.to_string().as_bytes(),
+            payload_name,
+        );
+    }
+    let bin = launcher.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launcher has no parent directory",
+        )
+    })?;
+    if !bin
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launcher must be installed directly under the managed bin directory",
+        ));
+    }
+    let root = bin.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launcher bin directory has no install root",
+        )
+    })?;
+    Ok(root.join(seed_dir).join(payload_name))
+}
+
+/// Execute the immutable Windows launcher-v1 protocol with an optional fallback `seed_dir`
+/// directory owned by a native installer (such as an MSI).
+#[cfg(windows)]
+pub fn run_windows_launcher_with_seed(payload_name: &str, seed_dir: &str) -> io::Result<i32> {
+    use std::io::Read;
+
+    let launcher = std::env::current_exe()?;
+    let bin = launcher.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launcher has no parent directory",
+        )
+    })?;
+    if windows_handle::directory_is_case_sensitive(&windows_handle::open_directory(bin, false)?)?
+        && bin.file_name() != Some(std::ffi::OsStr::new("bin"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launcher bin directory casing is noncanonical",
+        ));
+    }
+    let root = launcher
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid launcher location"))?;
+    let read_optional_selector =
+        |path: &Path| -> io::Result<Option<(windows_handle::LockedRegularFile, Vec<u8>)>> {
+            match windows_handle::lock_regular(path) {
+                Ok(mut lock) => {
+                    let mut bytes = Vec::new();
+                    Read::take(&mut lock.file, 129).read_to_end(&mut bytes)?;
+                    if bytes.len() > 128 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{} is too large", path.display()),
+                        ));
+                    }
+                    Ok(Some((lock, bytes)))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+    let active = read_optional_selector(&root.join("active"))?;
+    let seed = read_optional_selector(&root.join(seed_dir).join("version"))?;
+    let payload = resolve_launcher_v1_with_seed(
+        &launcher,
+        active.as_ref().map(|(_, bytes)| bytes.as_slice()),
+        seed_dir,
+        seed.as_ref().map(|(_, bytes)| bytes.as_slice()),
+        payload_name,
+    )?;
+    let payload_lock = windows_handle::lock_regular(&payload)?;
+
+    let mut child = std::process::Command::new(payload)
+        .args(std::env::args_os().skip(1))
+        .spawn()?;
+    drop(payload_lock);
+    drop(seed);
+    drop(active);
+    let status = child.wait()?;
+    status.code().ok_or_else(|| {
+        io::Error::other("managed payload exited without a Windows process exit code")
+    })
+}
+
+/// The launcher artifact is Windows-only; keeping a stub lets all-target checks build the named
+/// binary without pretending it can launch on another platform.
+#[cfg(not(windows))]
+pub fn run_windows_launcher_with_seed(payload_name: &str, seed_dir: &str) -> io::Result<i32> {
+    let _ = (payload_name, seed_dir);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "relswap launcher is only supported on Windows",
+    ))
+}
+
 /// Execute the immutable Windows launcher-v1 protocol and return the payload exit code.
 #[cfg(windows)]
 pub fn run_windows_launcher(payload_name: &str) -> io::Result<i32> {
@@ -699,7 +862,7 @@ pub fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        return sync_dir(parent);
+        sync_dir(parent)
     }
     #[cfg(target_os = "linux")]
     {
@@ -778,6 +941,163 @@ pub fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
             "this target has no supported atomic no-replace rename",
         ))
     }
+}
+
+/// Atomically exchange two real directories in the same parent directory.
+///
+/// Used on macOS (`RENAME_SWAP`) and Linux (`RENAME_EXCHANGE`) to swap a staged `.app` bundle into
+/// place without any window where the destination bundle is missing.
+pub fn atomic_swap_dir(source: &Path, destination: &Path) -> io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", destination.display()),
+        )
+    })?;
+    ensure_directory(parent)?;
+    ensure_directory(source)?;
+    ensure_directory(destination)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let source_c = CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
+        let destination_c = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
+        })?;
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source_c.as_ptr(),
+                libc::AT_FDCWD,
+                destination_c.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOSYS) | Some(libc::EINVAL)
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("atomic directory swap is unavailable: {error}"),
+                ));
+            }
+            return Err(error);
+        }
+        sync_dir(parent)?;
+        if let Some(source_parent) = source.parent()
+            && source_parent != parent
+        {
+            sync_dir(source_parent)?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let source_c = CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
+        let destination_c = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
+        })?;
+        let result = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                source_c.as_ptr(),
+                libc::AT_FDCWD,
+                destination_c.as_ptr(),
+                libc::RENAME_SWAP,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        sync_dir(parent)?;
+        if let Some(source_parent) = source.parent()
+            && source_parent != parent
+        {
+            sync_dir(source_parent)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (source, destination, parent);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this target has no supported atomic directory swap",
+        ))
+    }
+}
+
+/// Recursively copy a regular directory tree into a newly-created `destination`, refusing symlinks
+/// and special files and syncing every written file and directory. The copy is world-readable
+/// whatever the source modes are: directories are `0755`, files `0755` or `0644`.
+pub fn copy_dir_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    ensure_directory(source)?;
+    ensure_directory_tree(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-UTF-8 entry in {}", source.display()),
+            )
+        })?;
+        if !is_safe_basename(name_str, cfg!(windows)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe entry name {name_str:?}"),
+            ));
+        }
+        let metadata = fs::symlink_metadata(&src_path)?;
+        if metadata.file_type().is_symlink() || is_reparse_point(&src_path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to copy symlink {}", src_path.display()),
+            ));
+        }
+        let dst_path = destination.join(name_str);
+        if metadata.is_dir() {
+            copy_dir_tree(&src_path, &dst_path)?;
+        } else if metadata.is_file() {
+            let mut file = open_regular_file(&src_path)?;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.read_to_end(&mut bytes)?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 != 0 {
+                    Some(0o755)
+                } else {
+                    Some(0o644)
+                }
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            create_new_file(&dst_path, &bytes, mode)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to copy special file {}", src_path.display()),
+            ));
+        }
+    }
+    // Directories are created private. An activated bundle has to open for every account, as the
+    // same app copied out of a disk image does.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o755))?;
+    }
+    sync_dir(destination)
 }
 
 fn ensure_directory(path: &Path) -> io::Result<()> {
@@ -1822,6 +2142,115 @@ mod tests {
         let pointer = root.join("hyprmux");
         atomic_switch_symlink(&pointer, &target).unwrap();
         assert_eq!(read_symlink(&pointer).unwrap(), Some(target));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn launcher_with_seed_prefers_active_unless_seed_is_newer_or_active_absent() {
+        let launcher = Path::new("/managed/rozi-desktop/bin/rozi-desktop.exe");
+        // Fresh MSI install: no active file yet -> launches seed.
+        assert_eq!(
+            resolve_launcher_v1_with_seed(
+                launcher,
+                None,
+                "seed",
+                Some(b"0.4.0"),
+                "rozi-desktop.exe"
+            )
+            .unwrap(),
+            PathBuf::from("/managed/rozi-desktop/seed/rozi-desktop.exe")
+        );
+        // After relswap update past seed -> launches managed version.
+        assert_eq!(
+            resolve_launcher_v1_with_seed(
+                launcher,
+                Some(b"0.4.1"),
+                "seed",
+                Some(b"0.4.0"),
+                "rozi-desktop.exe"
+            )
+            .unwrap(),
+            PathBuf::from("/managed/rozi-desktop/versions/0.4.1/rozi-desktop.exe")
+        );
+        // After rollback to the same version as seed -> still launches managed version.
+        assert_eq!(
+            resolve_launcher_v1_with_seed(
+                launcher,
+                Some(b"0.4.0"),
+                "seed",
+                Some(b"0.4.0"),
+                "rozi-desktop.exe"
+            )
+            .unwrap(),
+            PathBuf::from("/managed/rozi-desktop/versions/0.4.0/rozi-desktop.exe")
+        );
+        // After a newer MSI upgrades seed past active -> launches newer seed.
+        assert_eq!(
+            resolve_launcher_v1_with_seed(
+                launcher,
+                Some(b"0.4.1"),
+                "seed",
+                Some(b"0.5.0"),
+                "rozi-desktop.exe"
+            )
+            .unwrap(),
+            PathBuf::from("/managed/rozi-desktop/seed/rozi-desktop.exe")
+        );
+        // Script install without seed -> launches managed version.
+        assert_eq!(
+            resolve_launcher_v1_with_seed(
+                launcher,
+                Some(b"0.4.1"),
+                "seed",
+                None,
+                "rozi-desktop.exe"
+            )
+            .unwrap(),
+            PathBuf::from("/managed/rozi-desktop/versions/0.4.1/rozi-desktop.exe")
+        );
+        // Traversal in seed_dir is rejected.
+        assert!(
+            resolve_launcher_v1_with_seed(
+                launcher,
+                None,
+                "../evil",
+                Some(b"0.4.0"),
+                "rozi-desktop.exe"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_swap_dir_and_copy_dir_tree_exchange_bundles_safely() {
+        let root = test_temp_dir().join(format!(
+            "relswap-dir-swap-test-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let v1 = root.join("v1");
+        let v2 = root.join("v2");
+        fs::create_dir_all(v1.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(v2.join("Contents/MacOS")).unwrap();
+        fs::write(v1.join("Contents/MacOS/app"), b"one").unwrap();
+        fs::write(v2.join("Contents/MacOS/app"), b"two").unwrap();
+        set_executable(&v1.join("Contents/MacOS/app")).unwrap();
+        set_executable(&v2.join("Contents/MacOS/app")).unwrap();
+
+        let copied = root.join("copied");
+        copy_dir_tree(&v2, &copied).unwrap();
+        assert_eq!(fs::read(copied.join("Contents/MacOS/app")).unwrap(), b"two");
+
+        atomic_swap_dir(&copied, &v1).unwrap();
+        assert_eq!(fs::read(v1.join("Contents/MacOS/app")).unwrap(), b"two");
+        assert_eq!(fs::read(copied.join("Contents/MacOS/app")).unwrap(), b"one");
+
+        // Refuses symlinks inside source tree.
+        std::os::unix::fs::symlink(v2.join("Contents/MacOS/app"), v2.join("link")).unwrap();
+        assert!(copy_dir_tree(&v2, &root.join("bad-copy")).is_err());
+
         let _ = fs::remove_dir_all(root);
     }
 }

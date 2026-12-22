@@ -66,6 +66,7 @@ fn run() -> Result<()> {
                 &[
                     "name",
                     "launcher-name",
+                    "macos-bundle",
                     "version",
                     "output",
                     "artifacts-dir",
@@ -81,6 +82,7 @@ fn run() -> Result<()> {
                 &[
                     "name",
                     "launcher-name",
+                    "macos-bundle",
                     "manifest",
                     "output",
                     "key-id",
@@ -98,6 +100,7 @@ fn run() -> Result<()> {
                 &[
                     "name",
                     "launcher-name",
+                    "macos-bundle",
                     "manifest",
                     "signatures",
                     "keys",
@@ -132,16 +135,17 @@ Commands:\n\
       existing files are never overwritten. Keep PATH to the private key outside the repository.\n\
   rotate --id ID --private-key PATH --public-key PATH\n\
       Generate a rotation key pair suitable for appending to the trust store.\n\
-  manifest --name APP [--launcher-name FILE] --version VERSION --output PATH\n\
-           [--artifacts-dir DIR] [--archive PATH ...] [--expires-at RFC3339]\n\
+  manifest --name APP [--launcher-name FILE] [--macos-bundle NAME.app]\n\
+           --version VERSION --output PATH [--artifacts-dir DIR] [--archive PATH ...]\n\
+           [--expires-at RFC3339]\n\
       Inspect completed canonical archives, write {{name}}-release.json, and write adjacent\n\
       .sha256 files from the final archive bytes.\n\
-  sign --name APP [--launcher-name FILE] --manifest PATH --output PATH --key-id ID\n\
-       [--private-key PATH] [--append]\n\
+  sign --name APP [--launcher-name FILE] [--macos-bundle NAME.app]\n\
+       --manifest PATH --output PATH --key-id ID [--private-key PATH] [--append]\n\
       Sign the exact manifest bytes. The private key is base64 in PATH, or in\n\
       RELSWAP_RELEASE_PRIVATE_KEY when PATH is omitted.\n\
-  verify --name APP [--launcher-name FILE] --manifest PATH --signatures PATH --keys PATH\n\
-         --artifacts-dir DIR\n\
+  verify --name APP [--launcher-name FILE] [--macos-bundle NAME.app]\n\
+         --manifest PATH --signatures PATH --keys PATH --artifacts-dir DIR\n\
       Verify the rotation envelope, trusted public key, archive layout, payload hashes, sizes,\n\
       and adjacent checksums.\n\
   trust-check --keys PATH\n\
@@ -159,12 +163,16 @@ fn app_from_args(args: &Arguments) -> Result<App> {
             .unwrap_or_else(|| format!("{name}-launcher.exe"))
             .into_boxed_str(),
     );
+    let macos_bundle: Option<&'static str> = args
+        .optional_one("macos-bundle")?
+        .map(|value| -> &'static str { Box::leak(value.to_string().into_boxed_str()) });
     Ok(App {
         name,
         version: "0.0.0",
         repository_url: "https://example.invalid/",
         trust_anchor: EMPTY_TRUST_ANCHOR,
         windows_companions: &[],
+        macos_bundle,
         activation: ActivationStrategy::WindowsLauncher {
             launcher_name,
             protocol: 1,
@@ -524,6 +532,8 @@ fn inspect_archive(app: &App, path: &Path, version: &str) -> Result<ArtifactProb
         .ok_or_else(|| format!("archive {name} does not match version {version}"))?;
     let target = stem.to_string();
     validate_target(&target)?;
+    let parsed_target = Target::from_str(&target).map_err(|error| error.to_string())?;
+    let parsed_version = Target::parse_version(version).map_err(|error| error.to_string())?;
     let is_windows = target_is_windows(&target);
     if is_windows != (suffix == ".zip") {
         return Err(format!(
@@ -532,12 +542,17 @@ fn inspect_archive(app: &App, path: &Path, version: &str) -> Result<ArtifactProb
     }
     let root = name.strip_suffix(suffix).unwrap_or(name);
     let archive_hash = hash_file(path)?;
-    let expected_payload = app.payload_name(is_windows);
-    let expected_payload_path = format!("{root}/{expected_payload}");
-    let expected_launcher = app
-        .launcher_name()
-        .ok_or_else(|| "app does not configure a Windows launcher".to_string())?;
-    let expected_launcher_path = format!("{root}/{expected_launcher}");
+    let expected_payload_path = parsed_target.payload_path(app, &parsed_version);
+    let expected_launcher_path = if is_windows {
+        let expected_launcher = app
+            .launcher_name()
+            .ok_or_else(|| "app does not configure a Windows launcher".to_string())?;
+        format!("{root}/{expected_launcher}")
+    } else {
+        app.launcher_name()
+            .map(|name| format!("{root}/{name}"))
+            .unwrap_or_default()
+    };
     let contents = if is_windows {
         inspect_zip(path, root, &expected_payload_path, &expected_launcher_path)?
     } else {
@@ -545,7 +560,10 @@ fn inspect_archive(app: &App, path: &Path, version: &str) -> Result<ArtifactProb
     };
     let launcher = contents.launcher;
     if is_windows && launcher.is_none() {
-        return Err(format!("Windows archive {name} lacks {expected_launcher}"));
+        return Err(format!(
+            "Windows archive {name} lacks {}",
+            app.launcher_name().unwrap_or_default()
+        ));
     }
     if !is_windows && launcher.is_some() {
         return Err(format!("non-Windows archive {name} contains a launcher"));
@@ -610,7 +628,7 @@ fn inspect_tar(path: &Path, root: &str, payload: &str, launcher: &str) -> Result
                     return Err(format!("payload {member} is not executable"));
                 }
                 payload_digest = Some(digest);
-            } else if member == launcher {
+            } else if !launcher.is_empty() && member == launcher {
                 if entry.header().mode().unwrap_or(0) & 0o111 == 0 {
                     return Err(format!("launcher {member} is not executable"));
                 }
@@ -1033,6 +1051,7 @@ mod tests {
             repository_url: "https://example.invalid/",
             trust_anchor: EMPTY_TRUST_ANCHOR,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::WindowsLauncher {
                 launcher_name: "demo-launcher.exe",
                 protocol: 1,
@@ -1058,6 +1077,7 @@ mod tests {
             repository_url: "https://example.invalid/",
             trust_anchor: EMPTY_TRUST_ANCHOR,
             windows_companions: &[],
+            macos_bundle: None,
             activation: ActivationStrategy::WindowsLauncher {
                 launcher_name: "demo-launcher.exe",
                 protocol: 1,
@@ -1114,5 +1134,82 @@ mod tests {
         assert!(validate_published_at("2026-08-02T12:34:56Z").is_ok());
         assert!(validate_published_at("2026-08-02T12:34:56+00:00").is_err());
         assert!(validate_published_at("2026-08-02T12:34:56.123Z").is_err());
+    }
+
+    #[test]
+    fn macos_bundle_archive_is_inspected_at_bundle_payload_path() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Cursor;
+        use tar::Builder;
+
+        let app = App {
+            name: "rozi-desktop",
+            version: "0.0.0",
+            repository_url: "https://example.invalid/",
+            trust_anchor: EMPTY_TRUST_ANCHOR,
+            windows_companions: &[],
+            macos_bundle: Some("rozi.app"),
+            activation: ActivationStrategy::UnixSymlink,
+            self_test: None,
+        };
+        let version = "0.5.0";
+        let stem = format!("rozi-desktop-{version}-aarch64-apple-darwin");
+        let dir = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("relswap-cli-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{stem}.tar.gz"));
+
+        let file = File::create(&path).unwrap();
+        let encoder = GzEncoder::new(file, Compression::fast());
+        let mut builder = Builder::new(encoder);
+        for d in [
+            stem.clone(),
+            format!("{stem}/rozi.app"),
+            format!("{stem}/rozi.app/Contents"),
+            format!("{stem}/rozi.app/Contents/MacOS"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, d, Cursor::new(&[][..]))
+                .unwrap();
+        }
+        let mut plist_header = tar::Header::new_gnu();
+        plist_header.set_entry_type(tar::EntryType::Regular);
+        plist_header.set_size(5);
+        plist_header.set_mode(0o644);
+        plist_header.set_cksum();
+        builder
+            .append_data(
+                &mut plist_header,
+                format!("{stem}/rozi.app/Contents/Info.plist"),
+                Cursor::new(b"plist"),
+            )
+            .unwrap();
+        let mut exe_header = tar::Header::new_gnu();
+        exe_header.set_entry_type(tar::EntryType::Regular);
+        exe_header.set_size(7);
+        exe_header.set_mode(0o755);
+        exe_header.set_cksum();
+        builder
+            .append_data(
+                &mut exe_header,
+                format!("{stem}/rozi.app/Contents/MacOS/rozi-desktop"),
+                Cursor::new(b"desktop"),
+            )
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let probe = inspect_archive(&app, &path, version).expect("bundle archive inspected");
+        assert_eq!(probe.target, "aarch64-apple-darwin");
+        assert_eq!(probe.payload.size, 7);
+        assert_eq!(probe.payload.sha256, relswap::sha256_bytes(b"desktop"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

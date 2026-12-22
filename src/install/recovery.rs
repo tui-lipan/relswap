@@ -1,5 +1,6 @@
 //! Crash recovery, journal reconciliation, and staging cleanup.
 
+use super::activation::BundleContents;
 #[cfg(windows)]
 use super::journal::read_json;
 use super::journal::validate_install_state;
@@ -33,7 +34,7 @@ impl<D: Downloader> Installation<D> {
         // is refused by is one about state the caller does not have.
         fs_security::ensure_private_dir(&self.root)?;
         #[cfg(unix)]
-        if has_pointer && !has_install && !has_pending {
+        if !self.uses_active_file_pointer() && has_pointer && !has_install && !has_pending {
             // A command symlink is also a perfectly ordinary unmanaged user command.  Only a
             // canonical pointer into this private root is installation evidence; an unrelated
             // symlink must remain untouched and must not make an unmanaged check fail.
@@ -57,9 +58,26 @@ impl<D: Downloader> Installation<D> {
         if let Some(install) = &install {
             validate_install_state(install)?;
         }
-        let pointer = self.read_pointer_unlocked()?;
+        let mut pointer = self.read_pointer_unlocked()?;
         if let Some(pending) = pending {
             validate_pending(&pending)?;
+            // A first bundle install that stopped after placing the bundle but before writing
+            // `active` has no earlier version to return to. Finish it: dropping the journal would
+            // leave a bundle nothing owns, which a later install has to refuse to replace.
+            if self.uses_bundle_activation()
+                && pointer.is_none()
+                && pending.from.is_none()
+                && self
+                    .verify_final_version(&pending.to, None)
+                    .is_ok_and(|_| self.installed_bundle_matches(&pending.to))
+            {
+                self.sync_affected_parents()?;
+                executable::atomic_replace_file(
+                    &self.active_path(),
+                    pending.to.to_string().as_bytes(),
+                )?;
+                pointer = Some(pending.to.clone());
+            }
             match pointer {
                 Some(pointer) if pointer == pending.to => {
                     let state = self.verify_final_version(
@@ -93,6 +111,13 @@ impl<D: Downloader> Installation<D> {
                     return Ok(true);
                 }
                 Some(pointer) if Some(pointer.clone()) == pending.from => {
+                    // For macOS bundle activation, a crash between swapping the `.app` directory
+                    // and writing `active` leaves `active` pointing at `from` while `command_path`
+                    // already holds `to`. Reconcile `command_path` back to `from` before clearing
+                    // the journal so the bundle and authoritative pointer always agree.
+                    if self.uses_bundle_activation() {
+                        let _ = self.reconcile_bundle_to_version(&pointer)?;
+                    }
                     self.remove_pending()?;
                     self.fault(FaultPoint::PendingRemoved)?;
                     self.sync_affected_parents()?;
@@ -178,6 +203,33 @@ impl<D: Downloader> Installation<D> {
         Ok(true)
     }
 
+    /// Make the `.app` bundle at the command path match the retained `expected` version, swapping a
+    /// fresh copy in when the bundle is missing (moved to the Trash) or holds other bytes (an older
+    /// DMG dragged over it). Returns whether the bundle had to be replaced.
+    pub(super) fn reconcile_bundle_to_version(&self, expected: &Version) -> Result<bool> {
+        self.verify_final_version(expected, None)?;
+        let matches = self.installed_bundle_matches(expected);
+        if !matches {
+            self.swap_bundle_into_command_path(expected)?;
+        }
+        Ok(!matches)
+    }
+
+    /// Whether every file of the bundle at the command path equals the retained `version`, which
+    /// the caller has verified. An unreadable bundle does not match.
+    fn installed_bundle_matches(&self, version: &Version) -> bool {
+        let Some(retained) = self.bundle_dir(version) else {
+            return false;
+        };
+        match (
+            BundleContents::read(&retained),
+            BundleContents::read(&self.command_path),
+        ) {
+            (Ok(retained), Ok(installed)) => retained == installed,
+            _ => false,
+        }
+    }
+
     fn launcher_state_disagrees(
         &self,
         install: &InstallState,
@@ -249,10 +301,46 @@ impl<D: Downloader> Installation<D> {
                     }
                 }
             }
-            fs::remove_dir_all(path)?;
+            let pruned = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(PRUNE_PREFIX));
+            match fs::remove_dir_all(path) {
+                // A pruned version can hold files a running process still uses, which Windows
+                // refuses to delete. It is only garbage, so it must not block any operation.
+                Err(_) if pruned => {}
+                result => result?,
+            }
         }
         executable::sync_dir(&staging)?;
+        if self.uses_bundle_activation() {
+            self.cleanup_bundle_staging();
+        }
         Ok(())
+    }
+
+    fn cleanup_bundle_staging(&self) {
+        let Some(parent) = self.command_path.parent() else {
+            return;
+        };
+        let Some(bundle_name) = self.command_path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let prefix = format!(".{bundle_name}.relswap-");
+        let Ok(entries) = fs::read_dir(parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with(&prefix)
+                && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
     }
 
     #[cfg(windows)]

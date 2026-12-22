@@ -3,6 +3,7 @@
 use super::journal::{launcher_metadata, validate_install_state, validate_version_state};
 use super::*;
 use crate::release::{ReleaseMetadata, ReleaseTarget};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -343,6 +344,77 @@ impl<D: Downloader> Installation<D> {
         self.activate_existing(target)
     }
 
+    /// Remove retained version directories that are neither active, previous, nor listed in
+    /// `keep`.
+    ///
+    /// Each removed directory is moved into `.staging/` first so an interrupted removal or a
+    /// running process holding a file open on Windows never leaves a half-deleted directory under
+    /// `versions/`. Versions that cannot be moved because they are busy/locked are skipped.
+    /// Returns the sorted list of removed versions.
+    pub fn prune_versions(&self, keep: &[Version]) -> Result<Vec<Version>> {
+        if !self.recover_if_managed()? {
+            return Ok(Vec::new());
+        }
+        let lock = self.lock_for_mutation()?;
+        let result = self.prune_versions_locked(&lock, keep);
+        drop(lock);
+        result
+    }
+
+    fn prune_versions_locked(&self, _lock: &InstallLock, keep: &[Version]) -> Result<Vec<Version>> {
+        let Some(active) = self.read_pointer_unlocked()? else {
+            return Ok(Vec::new());
+        };
+        let Some(install) = self.read_install_state()? else {
+            return Ok(Vec::new());
+        };
+        validate_install_state(&install)?;
+        let versions_dir = self.versions_dir();
+        if !lexists(&versions_dir)? {
+            return Ok(Vec::new());
+        }
+        let staging = self.staging_dir();
+        fs_security::ensure_private_dir(&staging)?;
+
+        let mut protected = vec![active];
+        if let Some(previous) = install.previous {
+            protected.push(previous);
+        }
+        protected.extend(keep.iter().cloned());
+
+        let mut removed = Vec::new();
+        for version in self.installed_versions()? {
+            if protected.contains(&version) {
+                continue;
+            }
+            let dir = self.version_dir(&version);
+            let trash = staging.join(format!("{PRUNE_PREFIX}{version}-{}", random_id("prune")?));
+            match executable::rename_new(&dir, &trash) {
+                Ok(()) => {
+                    // Whatever cannot be deleted yet is retried by the next staging cleanup.
+                    let _ = fs::remove_dir_all(&trash);
+                    removed.push(version);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ExecutableFileBusy
+                    ) =>
+                {
+                    // Another process (for example on Windows) holds a file inside this version
+                    // open; leave the version directory intact for a later prune.
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !removed.is_empty() {
+            executable::sync_dir(&versions_dir)?;
+            executable::sync_dir(&staging)?;
+        }
+        removed.sort();
+        Ok(removed)
+    }
+
     fn fetch_exact_metadata(&self, version: &Version) -> Result<ReleaseMetadata> {
         let repository = self.repository_url()?;
         Ok(match &self.trusted_keys {
@@ -379,22 +451,71 @@ impl<D: Downloader> Installation<D> {
         version: Version,
     ) -> Result<ActivationResult> {
         let _ = self.recover_if_managed()?;
-        if lexists(&self.command_path)? && !lexists(&self.install_state_path())? {
-            #[cfg(windows)]
-            let proven = self.prove_retained_launcher_ownership()?;
-            #[cfg(not(windows))]
-            let proven = false;
-            if !proven {
-                return Err(InstallError::Invalid(format!(
-                    "refusing to replace existing unmanaged command {}",
-                    self.command_path.display()
-                )));
-            }
+        if lexists(&self.command_path)?
+            && !lexists(&self.install_state_path())?
+            && !self.can_adopt_existing_command()?
+        {
+            return Err(InstallError::Invalid(format!(
+                "refusing to replace existing unmanaged command {}",
+                self.command_path.display()
+            )));
         }
         let lock = self.lock_for_mutation()?;
         let result = self.activate_download_locked(&lock, metadata, archive, version);
         drop(lock);
         result
+    }
+
+    pub(super) fn can_adopt_existing_command(&self) -> Result<bool> {
+        if self.uses_bundle_activation() {
+            return Ok(self.adopt_existing_command && self.is_adoptable_bundle()?);
+        }
+        #[cfg(windows)]
+        {
+            if self.prove_retained_launcher_ownership()? {
+                return Ok(true);
+            }
+            if self.adopt_existing_command && self.is_adoptable_windows_launcher()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn is_adoptable_bundle(&self) -> Result<bool> {
+        if !self.uses_bundle_activation() {
+            return Ok(false);
+        }
+        let metadata = match fs::symlink_metadata(&self.command_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Ok(false);
+        }
+        let info_plist = self.command_path.join("Contents").join("Info.plist");
+        let payload = self
+            .command_path
+            .join("Contents")
+            .join("MacOS")
+            .join(self.app.host_payload_name());
+        Ok(executable::ensure_regular_file(&info_plist).is_ok()
+            && executable::ensure_regular_file(&payload).is_ok())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn is_adoptable_windows_launcher(&self) -> Result<bool> {
+        let Some(parent) = self.command_path.parent() else {
+            return Ok(false);
+        };
+        if !lexists(parent)? || !lexists(&self.bin_dir())? {
+            return Ok(false);
+        }
+        if !executable::same_directory_object(parent, &self.bin_dir())? {
+            return Ok(false);
+        }
+        Ok(executable::ensure_regular_file(&self.command_path).is_ok())
     }
 
     fn activate_download_locked(
@@ -448,8 +569,13 @@ impl<D: Downloader> Installation<D> {
                         ));
                     }
                     self.ensure_command_owned(Some(active), install.as_ref())?;
-                    let changed =
+                    let mut changed =
                         self.complete_legacy_version(active, &metadata, &archive, target)?;
+                    // Reinstalling the active version restores a bundle the user removed or
+                    // replaced; the version directory still holds the verified copy.
+                    if self.uses_bundle_activation() {
+                        changed |= self.reconcile_bundle_to_version(active)?;
+                    }
                     return Ok(ActivationResult {
                         version: active.clone(),
                         changed,
@@ -504,12 +630,16 @@ impl<D: Downloader> Installation<D> {
                             (launcher.size, launcher.sha256.as_str())
                         };
                     executable::ensure_regular_file(&self.command_path)?;
-                    verify_file_digest(
-                        &self.command_path,
-                        launcher_size,
-                        launcher_sha256,
-                        "installed launcher",
-                    )?;
+                    // An adopted launcher belongs to another installer and may come from another
+                    // release, so a retry after an interrupted adoption must not compare it.
+                    if !(self.adopt_existing_command && self.is_adoptable_windows_launcher()?) {
+                        verify_file_digest(
+                            &self.command_path,
+                            launcher_size,
+                            launcher_sha256,
+                            "installed launcher",
+                        )?;
+                    }
                 }
             }
         } else {
@@ -799,6 +929,11 @@ impl<D: Downloader> Installation<D> {
     fn switch_pointer(&self, version: &Version) -> Result<()> {
         let payload = self.payload_path(version);
         executable::ensure_regular_file(&payload)?;
+        if self.uses_bundle_activation() {
+            self.swap_bundle_into_command_path(version)?;
+            executable::atomic_replace_file(&self.active_path(), version.to_string().as_bytes())?;
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             executable::atomic_switch_symlink(&self.command_path, &payload)?;
@@ -807,6 +942,46 @@ impl<D: Downloader> Installation<D> {
         {
             executable::atomic_replace_file(&self.active_path(), version.to_string().as_bytes())?;
         }
+        Ok(())
+    }
+
+    pub(super) fn swap_bundle_into_command_path(&self, version: &Version) -> Result<()> {
+        let source_bundle = self.bundle_dir(version).ok_or_else(|| {
+            InstallError::Invalid("bundle activation requires a configured macOS bundle".into())
+        })?;
+        let parent = self.command_path.parent().ok_or_else(|| {
+            InstallError::Invalid(format!(
+                "managed bundle has no parent directory: {}",
+                self.command_path.display()
+            ))
+        })?;
+        let bundle_name = self
+            .command_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| InstallError::Invalid("managed bundle path has no filename".into()))?;
+        let staged = parent.join(format!(".{bundle_name}.relswap-{}", random_id("bundle")?));
+        let copy_result = executable::copy_dir_tree(&source_bundle, &staged);
+        if let Err(error) = copy_result {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(error.into());
+        }
+        let swap_result = if lexists(&self.command_path)? {
+            executable::atomic_swap_dir(&staged, &self.command_path)
+        } else {
+            executable::rename_new(&staged, &self.command_path)
+        };
+        if let Err(error) = swap_result {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(error.into());
+        }
+        // If we swapped with a prior bundle, `staged` now holds the replaced bundle. Removing it is
+        // best-effort: on macOS, a running copy of the old app keeps its open binaries mapped in
+        // memory while its directory is unlinked.
+        if lexists(&staged)? {
+            let _ = fs::remove_dir_all(&staged);
+        }
+        executable::sync_dir(parent)?;
         Ok(())
     }
 
@@ -850,6 +1025,8 @@ impl<D: Downloader> Installation<D> {
                 &archive_path,
                 &transaction.version_dir.join(COMPANION_ARCHIVE),
             )?;
+        } else if target.macos_bundle(self.app).is_some() {
+            executable::rename_new(&archive_path, &transaction.version_dir.join(BUNDLE_ARCHIVE))?;
         }
         executable::atomic_replace_file_with_mode(
             &transaction.version_dir.join(MANIFEST_FILE),
@@ -861,7 +1038,7 @@ impl<D: Downloader> Installation<D> {
             &metadata.signature_bytes,
             Some(0o600),
         )?;
-        let payload = transaction.version_dir.join(target.payload_name(self.app));
+        let payload = transaction.version_dir.join(self.payload_relative_path());
         executable::set_executable(&payload)?;
         let state = VersionState {
             schema_version: STATE_SCHEMA_VERSION,
@@ -916,12 +1093,16 @@ impl<D: Downloader> Installation<D> {
                     None,
                 )?;
             } else if !already_managed {
-                return Err(InstallError::Invalid(
-                    "existing Windows launcher requires a proven managed owner".into(),
-                ));
+                if !(self.adopt_existing_command && self.is_adoptable_windows_launcher()?) {
+                    return Err(InstallError::Invalid(
+                        "existing Windows launcher requires a proven managed owner".into(),
+                    ));
+                }
             } else if let Some(install) = self.read_install_state()? {
                 self.verify_installed_launcher(&install)?;
-            } else if !self.prove_retained_launcher_ownership()? {
+            } else if !(self.prove_retained_launcher_ownership()?
+                || (self.adopt_existing_command && self.is_adoptable_windows_launcher()?))
+            {
                 return Err(InstallError::Invalid(
                     "existing Windows launcher ownership could not be re-established".into(),
                 ));
@@ -1042,13 +1223,7 @@ impl<D: Downloader> Installation<D> {
             ));
         }
         let selected = manifest.asset_for(self.app, target)?;
-        if selected.asset.payload.path
-            != format!(
-                "{}/{}",
-                target.root_name(self.app, &state.version),
-                target.payload_name(self.app)
-            )
-        {
+        if selected.asset.payload.path != target.payload_path(self.app, &state.version) {
             return Err(InstallError::Invalid(
                 "signed payload path is not canonical".into(),
             ));
@@ -1065,9 +1240,25 @@ impl<D: Downloader> Installation<D> {
                 "version state payload digest does not match signed manifest".into(),
             ));
         }
-        let payload = dir.join(target.payload_name(self.app));
+        let payload = dir.join(self.payload_relative_path());
         executable::ensure_regular_file(&payload)?;
         verify_file_digest(&payload, state.size, &state.binary_sha256, "payload")?;
+        if let Some(bundle) = target.macos_bundle(self.app) {
+            // The manifest signs only the main executable and the archive. The retained archive
+            // vouches for everything else in the bundle.
+            let archive = read_regular_limited(
+                &dir.join(BUNDLE_ARCHIVE),
+                release::MAX_ARCHIVE_SIZE as usize,
+            )?;
+            let signed = release::inspect_archive(self.app, &archive, selected.asset)?;
+            if BundleContents::read(&dir.join(bundle))?
+                != BundleContents::from_archive(&signed.bundle_files)
+            {
+                return Err(InstallError::Invalid(
+                    "retained macOS app bundle differs from its signed archive".into(),
+                ));
+            }
+        }
         if target.is_windows() {
             let launcher = selected.launcher().ok_or_else(|| {
                 InstallError::Invalid("Windows release is missing launcher metadata".into())
@@ -1084,7 +1275,13 @@ impl<D: Downloader> Installation<D> {
             ));
         }
         let companions = self.verify_version_companions(dir, target, selected.asset)?;
-        validate_exact_version_members(self.app, dir, target, &companions)?;
+        validate_exact_version_members(
+            self.app,
+            dir,
+            target,
+            target.macos_bundle(self.app),
+            &companions,
+        )?;
         Ok(state)
     }
 
@@ -1270,12 +1467,7 @@ impl<D: Downloader> Installation<D> {
             return Ok(());
         }
         let Some(active) = active else {
-            #[cfg(windows)]
-            if install.is_none() && self.prove_retained_launcher_ownership()? {
-                // A first install can create the stable launcher before its version directory is
-                // renamed into place.  If the process dies at that boundary, the marker and the
-                // retained version prove that this launcher is ours even though install.json and
-                // active do not exist yet.
+            if self.can_adopt_existing_command()? {
                 return Ok(());
             }
             return Err(InstallError::Invalid(format!(
@@ -1294,6 +1486,22 @@ impl<D: Downloader> Installation<D> {
             ));
         }
         let version_state = self.verify_final_version(active, Some(&install.installation_id))?;
+        if self.uses_bundle_activation() {
+            let metadata = fs::symlink_metadata(&self.command_path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(InstallError::Invalid(
+                    "managed macOS bundle path is not a real directory".into(),
+                ));
+            }
+            let payload = self
+                .command_path
+                .join("Contents")
+                .join("MacOS")
+                .join(self.app.host_payload_name());
+            executable::ensure_regular_file(&payload)?;
+            let _ = version_state;
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             let Some(pointer) = executable::read_symlink(&self.command_path)? else {
@@ -1329,8 +1537,24 @@ impl<D: Downloader> Installation<D> {
         #[cfg(windows)]
         {
             if let Some(prior) = prior {
-                self.verify_installed_launcher(prior)?;
-                return Ok(prior.launcher.clone());
+                if self.verify_installed_launcher(prior).is_ok() {
+                    return Ok(prior.launcher.clone());
+                }
+                if !self.adopt_existing_command || !self.is_adoptable_windows_launcher()? {
+                    self.verify_installed_launcher(prior)?;
+                }
+            }
+            if self.adopt_existing_command && self.is_adoptable_windows_launcher()? {
+                let metadata = fs::symlink_metadata(&self.command_path)?;
+                let ownership = LauncherOwnership {
+                    owned: true,
+                    path: self.command_path.to_string_lossy().into_owned(),
+                    sha256: release::sha256_file(&self.command_path)?,
+                    size: metadata.len(),
+                    protocol: 1,
+                };
+                self.verify_installed_launcher_record(&ownership)?;
+                return Ok(Some(ownership));
             }
             let state = self.verify_final_version(version, None)?;
             let launcher = state.launcher.ok_or_else(|| {
@@ -1361,7 +1585,15 @@ impl<D: Downloader> Installation<D> {
                     "managed Windows installation lacks launcher ownership".into(),
                 )
             })?;
-            self.verify_installed_launcher_record(launcher)
+            match self.verify_installed_launcher_record(launcher) {
+                Ok(()) => Ok(()),
+                Err(_)
+                    if self.adopt_existing_command && self.is_adoptable_windows_launcher()? =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
         }
     }
 
@@ -1396,6 +1628,7 @@ fn validate_exact_version_members(
     app: &App,
     dir: &Path,
     target: ReleaseTarget,
+    macos_bundle: Option<&str>,
     companions: &[release::VerifiedMember],
 ) -> Result<()> {
     let payload_unix = app.payload_name(false);
@@ -1407,7 +1640,9 @@ fn validate_exact_version_members(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| InstallError::Invalid("version member is not UTF-8".into()))?;
-        let allowed = if target.is_windows() {
+        let allowed = if let Some(bundle) = macos_bundle {
+            name == bundle || name == BUNDLE_ARCHIVE || metadata_members.contains(&name)
+        } else if target.is_windows() {
             name == payload_windows
                 || metadata_members.contains(&name)
                 || (!companions.is_empty()
@@ -1422,7 +1657,9 @@ fn validate_exact_version_members(
             )));
         }
     }
-    let payload = if target.is_windows() {
+    let payload = if let Some(bundle) = macos_bundle {
+        bundle
+    } else if target.is_windows() {
         payload_windows.as_str()
     } else {
         payload_unix.as_str()
@@ -1435,4 +1672,68 @@ fn validate_exact_version_members(
         }
     }
     Ok(())
+}
+
+/// Every file of an `.app` bundle by relative path, with its digest and whether it is executable.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct BundleContents(BTreeMap<String, (String, bool)>);
+
+impl BundleContents {
+    fn from_archive(files: &[release::BundleFile]) -> Self {
+        Self(
+            files
+                .iter()
+                .map(|file| {
+                    (
+                        file.relative_path.clone(),
+                        (release::sha256_bytes(&file.data), file.mode & 0o111 != 0),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Read a bundle from disk, refusing links and special files.
+    pub(super) fn read(bundle: &Path) -> Result<Self> {
+        let mut contents = BTreeMap::new();
+        Self::read_dir(bundle, "", &mut contents)?;
+        Ok(Self(contents))
+    }
+
+    fn read_dir(
+        dir: &Path,
+        prefix: &str,
+        contents: &mut BTreeMap<String, (String, bool)>,
+    ) -> Result<()> {
+        let metadata = fs::symlink_metadata(dir)?;
+        if !metadata.is_dir() || executable::is_reparse_point(dir)? {
+            return Err(InstallError::Invalid(format!(
+                "macOS app bundle path is not a real directory: {}",
+                dir.display()
+            )));
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| {
+                InstallError::Invalid("macOS app bundle member is not UTF-8".into())
+            })?;
+            let path = entry.path();
+            let relative = format!("{prefix}{name}");
+            if fs::symlink_metadata(&path)?.is_dir() {
+                Self::read_dir(&path, &format!("{relative}/"), contents)?;
+                continue;
+            }
+            let mut file = executable::open_regular_file_secure(&path)?;
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                file.metadata()?.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            contents.insert(relative, (release::sha256_reader(&mut file)?, executable));
+        }
+        Ok(())
+    }
 }

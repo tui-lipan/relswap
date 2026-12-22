@@ -17,8 +17,8 @@ pub use install::{
     PendingActivation, Result as InstallResult, VersionState,
 };
 pub use release::{
-    Asset, DownloadResponse, DownloadedArchive, Downloader, ExtractedFiles, ExtractedPaths,
-    ExtractedRelease, FileDigest, LauncherInfo, MAX_ARCHIVE_SIZE, MAX_MEMBER_SIZE,
+    Asset, BundleFile, DownloadResponse, DownloadedArchive, Downloader, ExtractedFiles,
+    ExtractedPaths, ExtractedRelease, FileDigest, LauncherInfo, MAX_ARCHIVE_SIZE, MAX_MEMBER_SIZE,
     MAX_METADATA_SIZE, MAX_UNCOMPRESSED_SIZE, Manifest, PayloadInfo, ProgressObserver,
     ReleaseAsset, ReleaseError, ReleaseManifest, ReleaseMetadata, ReleaseTarget,
     Result as ReleaseResult, SelectedAsset, SignatureEntry, SignatureEnvelope, Target, TrustedKey,
@@ -32,4 +32,5 @@ pub use release::{
 /// Windows launcher entry point used by consumer shim binaries.
 pub mod launcher {
     pub use crate::fs::executable::run_windows_launcher as run;
+    pub use crate::fs::executable::run_windows_launcher_with_seed as run_with_seed;
 }
