@@ -2227,6 +2227,63 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// A version whose directory another process holds open cannot be moved on Windows. Pruning
+    /// must skip it, not fail, and remove it once the handle is gone.
+    #[cfg(windows)]
+    #[test]
+    fn prune_skips_a_version_whose_directory_is_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+        let versions = ["1.0.0", "1.1.0", "1.2.0"].map(|text| Version::parse(text).unwrap());
+        let root = test_temp_dir().join(format!("relswap-prune-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let command = root.join("bin/hyprmux.exe");
+        let downloader = FixtureDownloader::default();
+        let mut trusted = None;
+        for version in &versions {
+            let (metadata, key, archive) = signed_fixture(version);
+            let base = metadata.release_base.to_string();
+            let archive_name = Target::current().unwrap().archive_name(&TEST_APP, version);
+            for (name, bytes) in [
+                (TEST_APP.metadata_filename(), metadata.manifest_bytes),
+                (TEST_APP.signature_filename(), metadata.signature_bytes),
+                (archive_name, archive),
+            ] {
+                downloader.add(format!("{base}{name}"), bytes);
+            }
+            trusted = Some(key);
+        }
+        let manager = Installation::new(&TEST_APP, &root, &command, downloader, NoFaultInjector)
+            .with_trusted_keys(vec![trusted.unwrap()]);
+        for version in &versions {
+            manager.install_version(version.clone()).unwrap();
+        }
+
+        // Open the directory itself without FILE_SHARE_DELETE, so it cannot be renamed.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root.join("versions").join("1.0.0"))
+            .unwrap();
+        assert_eq!(manager.prune_versions(&[]).unwrap(), Vec::<Version>::new());
+        assert_eq!(manager.installed_versions().unwrap(), versions.to_vec());
+
+        drop(held);
+        assert_eq!(
+            manager.prune_versions(&[]).unwrap(),
+            vec![versions[0].clone()]
+        );
+        assert_eq!(
+            manager.installed_versions().unwrap(),
+            versions[1..].to_vec()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod bundles {
         use super::*;
