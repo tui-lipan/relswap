@@ -395,14 +395,9 @@ impl<D: Downloader> Installation<D> {
                     let _ = fs::remove_dir_all(&trash);
                     removed.push(version);
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::PermissionDenied | io::ErrorKind::ExecutableFileBusy
-                    ) =>
-                {
-                    // Another process (for example on Windows) holds a file inside this version
-                    // open; leave the version directory intact for a later prune.
+                Err(error) if in_use(&error) => {
+                    // Another process holds this version or a file inside it open; leave the
+                    // version directory intact for a later prune.
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -1736,4 +1731,21 @@ impl BundleContents {
         }
         Ok(())
     }
+}
+
+/// Whether a rename failed only because another process is using the path or something inside it.
+///
+/// Windows reports a running executable or an open file as access denied, but a handle on the
+/// directory itself as a sharing violation, which Rust has no `ErrorKind` for.
+fn in_use(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ExecutableFileBusy
+    ) || (cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ))
 }
